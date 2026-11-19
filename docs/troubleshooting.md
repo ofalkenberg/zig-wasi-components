@@ -39,17 +39,30 @@ For example, a file with no `package <ns>:<name>;` line generates bindings witho
 package``.
 Add the package line.
 
-### `error: UnknownType`
+### `error: UnknownType`, `UnknownInterface` or `UnknownWorld`
 
-Something in the file `use`s a type from a package that isn't in the file.
+Something in the file refers to a type, interface or world that isn't in the file.
 The generator reads a single file and doesn't follow dependencies.
 Flatten the WIT tree with `wasm-tools component wit` first, as described in [the WASI doc](wasi.md).
 
-### The generated bindings are nearly empty
+Package versions must match exactly, as with `wasm-tools`.
+`include wasi:cli/imports@0.2.6` doesn't find a package declared as `wasi:cli@0.2.8`.
 
-This has the same root cause as `UnknownType`, but it's quieter.
-If a world imports or exports interfaces from other packages and those packages are missing from the file, you get bindings with just `cabi_realloc` in them.
-Flatten the WIT first.
+### `error: DuplicateName`
+
+Two includes brought in the same function or named import, typically because two included worlds both include a third one.
+`wasm-tools` rejects this as well.
+Rename one side with `include ... with { name as other-name }`.
+
+### `error: VersionConflict`
+
+The world uses two versions of the same package, possibly through a `use` deep inside one of its interfaces.
+See [limitations.md](limitations.md#two-versions-of-the-same-package-in-one-world).
+
+### `error: IncludeCycle`
+
+A world ends up including itself, directly or through other worlds.
+`wasm-tools` rejects this as well.
 
 ## `wasm-tools` errors
 

@@ -180,6 +180,8 @@ It then reuses the old `resolved.wit` and everything built from it.
 
 The helper at the top of `build.zig` walks the tree at configure time.
 It registers every `.wit` file as an explicit input.
+If `deps/` is a symlink to a directory, pass that directory to the helper as well.
+The `wasi-demo` example does this for both `resolve` and `embed`.
 
 You can copy the helper straight into your own `build.zig`:
 
@@ -193,7 +195,10 @@ fn addWitTreeAsInputs(b: *std.Build, run: *std.Build.Step.Run, rel_root: []const
     defer dir.close(io);
     var walker = dir.walk(b.allocator) catch |e|
         std.debug.panic("addWitTreeAsInputs: walker init failed: {t}", .{e});
-    defer walker.deinit();
+    defer if (@TypeOf(std.Io.Dir.Walker.deinit) == fn (*std.Io.Dir.Walker, std.Io) void)
+        walker.deinit(io)
+    else
+        walker.deinit();
     while (true) {
         const maybe_entry = walker.next(io) catch |e|
             std.debug.panic("addWitTreeAsInputs: walker step failed: {t}", .{e});

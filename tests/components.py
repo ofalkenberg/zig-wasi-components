@@ -2,6 +2,7 @@
 """Compile generated bindings, validate components, and exercise the ABI."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -38,14 +39,15 @@ class World:
     """One world of one fixture. Neither the WIT check nor the bindings
     depend on the optimisation mode, so both run once."""
 
-    def __init__(self, repo, generator, work, source, world, wit):
+    def __init__(self, repo, generator, work, source, world, wit, *, all_features=False):
         self.repo = repo
         self.work = work
         self.source = source
         self.world = world
         self.wit = wit
+        self.features = ("--all-features",) if all_features else ()
         # The reference parser must accept the input before it tests our generator.
-        run("wasm-tools", "component", "wit", wit)
+        run("wasm-tools", "component", "wit", *self.features, wit)
         self.bindings = work / f"{source}.bindings.zig"
         self.bindings.write_text(run(generator, "gen", wit, world))
 
@@ -55,7 +57,7 @@ class World:
         out.mkdir()
         core = out / "core.wasm"
         run(
-            "zig", "build-exe", "-target", "wasm32-freestanding", "-O", mode,
+            os.environ.get("ZIG", "zig"), "build-exe", "-target", "wasm32-freestanding", "-O", mode,
             "-fno-entry", "-rdynamic",
             "--dep", "bindings", "--dep", "zig_wasi_components",
             f"-Mroot={tests / (self.source + '.zig')}",
@@ -64,7 +66,7 @@ class World:
             f"-femit-bin={core}",
         )
         embedded = out / "embedded.wasm"
-        run("wasm-tools", "component", "embed", self.wit, core,
+        run("wasm-tools", "component", "embed", *self.features, self.wit, core,
             "--world", self.world, "-o", embedded)
         component = out / "component.wasm"
         run("wasm-tools", "component", "new", embedded, "-o", component)
@@ -162,6 +164,17 @@ OPTION_CALLS = (
 )
 
 
+def check_stdout_errors(generator, work):
+    wit = work / "empty.wit"
+    wit.write_text("package test:empty; world demo {}")
+    for args in ((), ("dump", wit), ("gen", wit, "demo")):
+        with wit.open("rb") as read_only:
+            result = subprocess.run([generator, *args], stdout=read_only,
+                                    stderr=subprocess.PIPE, text=True, timeout=60)
+        if result.returncode == 0 or "WriteFailed" not in result.stderr:
+            raise AssertionError(f"{args} failed to report a stdout write error")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -171,6 +184,7 @@ def main():
     generator = (args.generator or repo / "zig-out/bin/zig_wasi_components").resolve()
     with tempfile.TemporaryDirectory(prefix="zig-wasi-components-") as directory:
         work = Path(directory)
+        check_stdout_errors(generator, work)
         http_wit = work / "http.wit"
         http_wit.write_text(run("wasm-tools", "component", "wit", repo / "examples/wasi-demo/wit"))
 
@@ -179,9 +193,19 @@ def main():
         identifiers = Pair(repo, generator, work, "identifiers")
         # A world `use` declaration retains structural type imports.
         options = Pair(repo, generator, work, "options", no_imports=False)
-        simple = [Pair(repo, generator, work, name) for name in ("resources", "async-types", "shadowing")]
+        simple = [Pair(repo, generator, work, name) for name in ("resources", "async-types", "shadowing", "fixed-lists")]
         borrows = Chain(repo, generator, work, "borrows")
-        expected_run = {"resources": "4294967314", "async-types": "true", "shadowing": "54321"}
+        p3 = repo / "examples/wasi-demo-p3"
+        p3_worlds = [
+            World(repo, generator, work, source, world, p3 / wit, all_features=True)
+            for source, world, wit in (
+                ("wasi-p3-imports", "imports", "wit/cli.wit"),
+                ("wasi-p3-command", "command", "wit/cli.wit"),
+                ("wasi-p3-service", "service", "wit-http/http.wit"),
+                ("wasi-p3-service-state", "service", "wit-http/http.wit"),
+            )
+        ]
+        expected_run = {"resources": "4294967314", "async-types": "true", "shadowing": "54321", "fixed-lists": "true"}
 
         for mode in MODES:
             component = scopes.build(mode)
@@ -210,6 +234,10 @@ def main():
 
             run("wasmtime", "run", "-S", "http", http.build(mode))
             print(f"{mode}: HTTP body failure returns without double-drop", flush=True)
+
+            for world in p3_worlds:
+                world.build(mode)
+            print(f"{mode}: WASI 0.3.2 imports, command and HTTP service bindings validate", flush=True)
 
 
 if __name__ == "__main__":

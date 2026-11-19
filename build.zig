@@ -12,7 +12,10 @@ fn addWitTreeAsInputs(b: *std.Build, run: *std.Build.Step.Run, rel_root: []const
     defer dir.close(io);
     var walker = dir.walk(b.allocator) catch |e|
         std.debug.panic("addWitTreeAsInputs: walker init failed: {t}", .{e});
-    defer walker.deinit();
+    defer if (@TypeOf(std.Io.Dir.Walker.deinit) == fn (*std.Io.Dir.Walker, std.Io) void)
+        walker.deinit(io)
+    else
+        walker.deinit();
     while (true) {
         const maybe_entry = walker.next(io) catch |e|
             std.debug.panic("addWitTreeAsInputs: walker step failed: {t}", .{e});
@@ -86,6 +89,18 @@ fn addComponent(
     return .{ .file = component };
 }
 
+fn addCli(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "zig_wasi_components",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zig_wasi_components", .module = mod }},
+        }),
+    });
+}
+
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
 // executed by an external runner. The functions in `std.Build` implement a DSL
@@ -114,7 +129,7 @@ pub fn build(b: *std.Build) void {
     // to our consumers. We must give it a name because a Zig package can expose
     // multiple modules and consumers will need to be able to specify which
     // module they want to access.
-    const mod = b.addModule("zig_wasi_components", .{
+    const target_mod = b.addModule("zig_wasi_components", .{
         // The root source file is the "entry point" of this module. Users of
         // this module will only be able to access public declarations contained
         // in this file, which means that if you have declarations that you
@@ -122,52 +137,12 @@ pub fn build(b: *std.Build) void {
         // of this module, you will have to make sure to re-export them from
         // the root file.
         .root_source_file = b.path("src/root.zig"),
-        // Later on we'll use this module as the root module of a test executable
-        // which requires us to specify a target.
         .target = target,
     });
 
-    // Here we define an executable. An executable needs to have a root module
-    // which needs to expose a `main` function. While we could add a main function
-    // to the module defined above, it's sometimes preferable to split business
-    // logic and the CLI into two separate modules.
-    //
-    // If your goal is to create a Zig library for others to use, consider if
-    // it might benefit from also exposing a CLI tool. A parser library for a
-    // data serialization format could also bundle a CLI syntax checker, for example.
-    //
-    // If instead your goal is to create an executable, consider if users might
-    // be interested in also being able to embed the core functionality of your
-    // program in their own executable in order to avoid the overhead involved in
-    // subprocessing your CLI tool.
-    //
-    // If neither case applies to you, feel free to delete the declaration you
-    // don't need and to put everything under a single module.
-    const exe = b.addExecutable(.{
-        .name = "zig_wasi_components",
-        .root_module = b.createModule(.{
-            // b.createModule defines a new module just like b.addModule but,
-            // unlike b.addModule, it does not expose the module to consumers of
-            // this package, which is why in this case we don't have to give it a name.
-            .root_source_file = b.path("src/main.zig"),
-            // Target and optimization levels must be explicitly wired in when
-            // defining an executable or library (in the root module), and you
-            // can also hardcode a specific target for an executable or library
-            // definition if desireable (e.g. firmware for embedded devices).
-            .target = target,
-            .optimize = optimize,
-            // List of modules available for import in source files part of the
-            // root module.
-            .imports = &.{
-                // Here "zig_wasi_components" is the name you will use in your source code to
-                // import this module (e.g. `@import("zig_wasi_components")`). The name is
-                // repeated because you are allowed to rename your imports, which
-                // can be extremely useful in case of collisions (which can happen
-                // importing modules from different packages).
-                .{ .name = "zig_wasi_components", .module = mod },
-            },
-        }),
-    });
+    const mod = b.createModule(.{ .root_source_file = target_mod.root_source_file });
+    const exe = addCli(b, target_mod, target, optimize);
+    const generator = if (target.query.isNative()) exe else addCli(b, mod, b.graph.host, optimize);
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
@@ -199,11 +174,8 @@ pub fn build(b: *std.Build) void {
     // command itself, like this: `zig build run -- arg1 arg2 etc`
     run_cmd.addPassthruArgs();
 
-    // Creates an executable that will run `test` blocks from the provided module.
-    // Here `mod` needs to define a target, which is why earlier we made sure to
-    // set the releative field.
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = target_mod,
     });
 
     // A run step that will run the test executable.
@@ -227,9 +199,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
 
     const component_tests = b.addSystemCommand(&.{"python3"});
+    component_tests.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     component_tests.addFileArg(b.path("tests/components.py"));
     component_tests.addArg("--generator");
-    component_tests.addArtifactArg(exe);
+    component_tests.addArtifactArg(generator);
     component_tests.addArg("--repo");
     component_tests.addDirectoryArg(b.path("."));
     component_tests.has_side_effects = true;
@@ -251,7 +224,7 @@ pub fn build(b: *std.Build) void {
         .os_tag = .freestanding,
     });
 
-    const gen_run = b.addRunArtifact(exe);
+    const gen_run = b.addRunArtifact(generator);
     gen_run.addArg("gen");
     gen_run.addFileArg(b.path("examples/greeter/greeter.wit"));
     gen_run.addArg("greeter");
@@ -300,7 +273,7 @@ pub fn build(b: *std.Build) void {
     demo_step.dependOn(&install_component.step);
 
     // ----- dual demo: Zig sibling of the Rust `math` component -----
-    const gen_math = b.addRunArtifact(exe);
+    const gen_math = b.addRunArtifact(generator);
     gen_math.addArg("gen");
     gen_math.addFileArg(b.path("examples/dual/math.wit"));
     gen_math.addArg("math");
@@ -339,7 +312,7 @@ pub fn build(b: *std.Build) void {
     dual_step.dependOn(&math_install.step);
 
     // ----- resource demo: a `counter` resource end-to-end -----
-    const gen_res = b.addRunArtifact(exe);
+    const gen_res = b.addRunArtifact(generator);
     gen_res.addArg("gen");
     gen_res.addFileArg(b.path("examples/resource/resource.wit"));
     gen_res.addArg("counts");
@@ -388,7 +361,7 @@ pub fn build(b: *std.Build) void {
     addWitTreeAsInputs(b, http_resolve, "examples/http-get/wit");
     const http_resolved = http_resolve.captureStdOut(.{ .basename = "resolved.wit" });
 
-    const http_gen = b.addRunArtifact(exe);
+    const http_gen = b.addRunArtifact(generator);
     http_gen.addArg("gen");
     http_gen.addFileArg(http_resolved);
     http_gen.addArg("client");
@@ -440,9 +413,10 @@ pub fn build(b: *std.Build) void {
     const wasi_resolve = b.addSystemCommand(&.{ "wasm-tools", "component", "wit" });
     wasi_resolve.addDirectoryArg(b.path("examples/wasi-demo/wit"));
     addWitTreeAsInputs(b, wasi_resolve, "examples/wasi-demo/wit");
+    addWitTreeAsInputs(b, wasi_resolve, "examples/wasi-demo/wit/deps");
     const wasi_resolved = wasi_resolve.captureStdOut(.{ .basename = "resolved.wit" });
 
-    const wasi_gen = b.addRunArtifact(exe);
+    const wasi_gen = b.addRunArtifact(generator);
     wasi_gen.addArg("gen");
     wasi_gen.addFileArg(wasi_resolved);
     wasi_gen.addArg("demo");
@@ -474,6 +448,7 @@ pub fn build(b: *std.Build) void {
     wasi_embed.addArtifactArg(wasi_exe);
     wasi_embed.addArgs(&.{ "--world", "demo:wasidemo/demo" });
     addWitTreeAsInputs(b, wasi_embed, "examples/wasi-demo/wit");
+    addWitTreeAsInputs(b, wasi_embed, "examples/wasi-demo/wit/deps");
     const wasi_embedded = wasi_embed.addPrefixedOutputFileArg("-o", "wasi-demo.embedded.wasm");
     const wasi_new = b.addSystemCommand(&.{ "wasm-tools", "component", "new" });
     wasi_new.addFileArg(wasi_embedded);
@@ -484,7 +459,7 @@ pub fn build(b: *std.Build) void {
     wasi_step.dependOn(&wasi_install.step);
 
     // ----- async-basic: async-with-callback canonical ABI end-to-end -----
-    const gen_async = b.addRunArtifact(exe);
+    const gen_async = b.addRunArtifact(generator);
     gen_async.addArg("gen");
     gen_async.addFileArg(b.path("examples/async-basic/world.wit"));
     gen_async.addArg("demo");
@@ -524,7 +499,7 @@ pub fn build(b: *std.Build) void {
     async_step.dependOn(&async_install.step);
 
     // ----- stream-demo: typed stream<u32> / stream<u64> end-to-end -----
-    const gen_stream = b.addRunArtifact(exe);
+    const gen_stream = b.addRunArtifact(generator);
     gen_stream.addArg("gen");
     gen_stream.addFileArg(b.path("examples/stream-demo/world.wit"));
     gen_stream.addArg("demo");
@@ -571,7 +546,7 @@ pub fn build(b: *std.Build) void {
     // `wasmtime serve -S p3,cli -W component-model-async,component-model-more-async-builtins`.
     // Wasmtime implements the 0.3.0 interfaces and links the 0.3.2
     // imports through semver-compatible resolution.
-    const p3 = addComponent(b, exe, mod, wasm_target, .{
+    const p3 = addComponent(b, generator, mod, wasm_target, .{
         .name = "wasi-demo-p3",
         .root_source = "examples/wasi-demo-p3/component.zig",
         .wit = "examples/wasi-demo-p3/wit/cli.wit",
@@ -579,7 +554,7 @@ pub fn build(b: *std.Build) void {
     });
     const p3_install = b.addInstallFile(p3.file, "wasm/wasi-demo-p3.component.wasm");
 
-    const p3http = addComponent(b, exe, mod, wasm_target, .{
+    const p3http = addComponent(b, generator, mod, wasm_target, .{
         .name = "wasi-http-check",
         .root_source = "examples/wasi-demo-p3/http-check.zig",
         .wit = "examples/wasi-demo-p3/wit-http/http.wit",

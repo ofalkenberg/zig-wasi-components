@@ -14,7 +14,6 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buf: [4096]u8 = undefined;
     var stdout_w: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
     const out = &stdout_w.interface;
-    defer out.flush() catch {};
 
     if (args.len < 2) {
         try out.print(
@@ -23,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
             \\  {0s} gen  <wit-file> <world>   emit Zig bindings to stdout
             \\
         , .{if (args.len > 0) args[0] else "zig-wit"});
-        return;
+        return out.flush();
     }
 
     const cmd = args[1];
@@ -63,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
                 i.funcs.len,
             });
         }
-        return;
+        return out.flush();
     }
     if (std.mem.eql(u8, cmd, "gen")) {
         if (args.len < 4) return error.MissingArgument;
@@ -114,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
         };
         const code = try lib.codegen.generateWorld(arena, pkg, wld, .{});
         try out.writeAll(code);
-        return;
+        return out.flush();
     }
     var err_buf: [256]u8 = undefined;
     var err_w: Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);

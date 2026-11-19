@@ -7,10 +7,11 @@ zig build test test-components
 zig test src/root.zig -O ReleaseFast
 ```
 
-`test-components` needs Python 3, `zig`, `wasm-tools`, and `wasmtime` on
-`PATH`. It builds every fixture in Debug and ReleaseSmall, checks its WIT
-with the reference parser, generates and compiles the Zig bindings, creates
-and validates the component, and checks returned values in Wasmtime.
+`test-components` uses the Zig executable that started the build.
+It needs Python 3, `wasm-tools`, and `wasmtime` on `PATH`.
+It checks the fixture WIT with the reference parser, then compiles the generated bindings and validates the components in Debug and ReleaseSmall.
+The WASI 0.3.2 fixtures check all imports used by the command and HTTP service bindings, including optional interfaces.
+The runtime fixtures check returned values in Wasmtime.
 Imported calls use a second component as their implementation. Temporary
 build files are removed when the runner exits. The HTTP failure fixture
 fails while finishing its request body, before a network request is sent.

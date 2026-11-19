@@ -37,6 +37,17 @@ The generator fails with `error.Unsupported` when it finds one in a function sig
 If you need more bits, split them across multiple `flags` types.
 You can also model them with a record of `bool` fields.
 
+## Two versions of the same package in one world
+
+`wasm-tools` lets a world use `test:lib/log@1.0.0` and `test:lib/log@2.0.0` side by side, for example when an included world pulls in a newer version.
+The generated Zig names leave the version out, so both would land in the same `test_lib_log` namespace.
+`gen` fails with `error: VersionConflict` instead.
+This also applies to versions reached through `use`, and to different interfaces of the same package.
+Pick one version for the whole world.
+
+The file itself may contain several versions of a package.
+Only the one the world uses ends up in the bindings.
+
 ## Multi-named result tuples
 
 WIT used to allow returns such as `func() -> (a: u32, b: string)`.
@@ -70,10 +81,6 @@ You get the `dump` and `gen` subcommands and their exit codes.
 
 Parse errors name the problem, such as `UnexpectedToken`, but don't tell you where it is.
 Run `wasm-tools component wit` on the same file to find the line.
-
-`gen` doesn't check that everything a world imports or exports is actually in the file.
-If an interface is missing from an unflattened WIT, it's silently left out of the bindings.
-See [the WASI doc](wasi.md#why-interface-only-wit-files-do-not-work-directly).
 
 To script the generator, run it with the file and world.
 The exit code is non-zero on any failure, and errors go to stderr.

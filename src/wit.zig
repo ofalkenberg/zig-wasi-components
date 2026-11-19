@@ -658,12 +658,10 @@ const Parser = struct {
         const start = self.tok.pos;
         while (self.tok.pos < self.tok.src.len) {
             const c = self.tok.src[self.tok.pos];
-            // Stop on `.` unless it is followed by an alphanumeric — the
-            // `.{` after a use path is part of the surrounding grammar,
-            // not the version.
+            // A dot can start another version identifier or a scoped use list.
             if (c == '.') {
                 const next = if (self.tok.pos + 1 < self.tok.src.len) self.tok.src[self.tok.pos + 1] else 0;
-                if (!ascii.isAlphanumeric(next)) break;
+                if (!ascii.isAlphanumeric(next) and next != '-') break;
                 self.tok.pos += 1;
                 continue;
             }
@@ -1404,7 +1402,8 @@ const Parser = struct {
 };
 
 pub fn parse(gpa: Allocator, src: []const u8) Error!Package {
-    var parser: Parser = .{ .gpa = gpa, .tok = .{ .src = src, .gpa = gpa } };
+    const input = mem.cutPrefix(u8, src, "\u{feff}") orelse src;
+    var parser: Parser = .{ .gpa = gpa, .tok = .{ .src = input, .gpa = gpa } };
     defer parser.tok.deinit();
     return parser.parsePackage();
 }
@@ -1766,6 +1765,13 @@ test "second semicolon package and nested package blocks are rejected" {
     try testing.expectEqualStrings("d", pkg.deps[0].name);
 }
 
+test "UTF-8 byte order mark at the start of a WIT file" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try parse(arena.allocator(), "\u{feff}package a:b; world w {}");
+    try testing.expectEqualStrings("w", pkg.worlds[0].name);
+}
+
 test "strict semver versions" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1979,6 +1985,10 @@ test "semver suffixes are validated" {
     const a = arena.allocator();
     _ = try parse(a, "package a:b@1.0.0-rc.1+build.01;");
     _ = try parse(a, "package a:b@1.0.0-18446744073709551616;");
+    const pkg = try parse(a, "package a:b; interface i { use a:dep/types@1.2.3-rc.-next+build.-info.{word}; }");
+    const u = pkg.interfaces[0].uses[0];
+    try testing.expectEqualStrings("1.2.3-rc.-next+build.-info", u.path.version.?.text);
+    try testing.expectEqualStrings("word", u.items.?[0].name);
     for ([_][]const u8{ "1.0.0-", "1.0.0-01", "1.0.0+", "1.0.0+a+b", "1.0.0-18446744073709551616.01" }) |ver| {
         const src = try std.fmt.allocPrint(a, "package a:b@{s};", .{ver});
         try testing.expectError(Error.InvalidVersion, parse(a, src));

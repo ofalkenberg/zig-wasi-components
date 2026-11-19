@@ -224,9 +224,7 @@ If the file doesn't declare any worlds, the CLI lists its interfaces and suggest
 If it does declare worlds, the error lists those instead.
 
 Even a file that contains a world usually refers to other packages.
-Without flattening, `gen` fails with `error: UnknownType` as soon as something `use`s a type from another package.
-
-Worse, a world that only imports or exports foreign interfaces generates without complaint, but silently leaves out every one of those imports and exports.
+Without flattening, `gen` fails with `error: UnknownInterface`, `UnknownWorld` or `UnknownType` as soon as the world reaches into another package.
 Always pass a world file that already inlines its dependencies, or the multi-package output of `wasm-tools component wit`.
 
 ## What about WIT format conversion?

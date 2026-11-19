@@ -46,6 +46,11 @@ const Allocator = std.mem.Allocator;
 pub const Error = error{
     Unsupported,
     UnknownType,
+    UnknownInterface,
+    UnknownWorld,
+    DuplicateName,
+    VersionConflict,
+    IncludeCycle,
     OutOfMemory,
 } || std.Io.Writer.Error;
 
@@ -623,7 +628,7 @@ fn isPunnableListElem(r: *Resolver, ty: wit.TypeRef) bool {
 
 /// Backing-integer width of a `flags<N>` type, capped at the
 /// canonical-ABI spec's `0 < n <= 32` boundary. Used by every site
-/// that emits a `packed struct(uN)` or bit-casts to/from one.
+/// that emits a flags struct or bit-casts to/from one.
 fn flagBackingBits(label_count: usize) usize {
     return if (label_count <= 8) 8 else if (label_count <= 16) 16 else 32;
 }
@@ -1340,7 +1345,8 @@ fn emitTypeDecl(w: *std.Io.Writer, r: *Resolver, t: wit.TypeDef) Error!void {
             try w.writeAll("};\n\n");
         },
         .flags => |labels| {
-            try w.writeAll("packed struct(u");
+            const layout = if (comptime std.zig.Token.getKeyword("bitpack") != null) "bitpack" else "packed";
+            try w.writeAll(layout ++ " struct(u");
             const total_bits: usize = if (labels.len <= 8) 8 else if (labels.len <= 16) 16 else if (labels.len <= 32) 32 else ((labels.len + 31) / 32) * 32;
             try w.print("{d}) {{\n", .{total_bits});
             for (labels) |l| {
@@ -3253,38 +3259,36 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
 
     // Flatten the world by expanding `include` clauses (e.g.
     // `world client { include wasi:cli/command@0.2.6; }`).
-    var expanded_externs: std.ArrayList(wit.Extern) = .empty;
-    defer expanded_externs.deinit(gpa);
-    try expandIncludes(gpa, pkg, world, &expanded_externs);
-    var flat_world = world;
-    flat_world.externs = expanded_externs.items;
+    var flat_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer flat_arena.deinit();
+    const flat = try expandIncludes(flat_arena.allocator(), &pkg, &world);
+    const visible = &flat.visible;
 
     var resolver: Resolver = .{ .gpa = gpa };
     defer resolver.deinit();
     // World-scope types live at file scope (no iface prefix).
-    var included_worlds: std.ArrayList(*const wit.World) = .empty;
-    defer included_worlds.deinit(gpa);
-    try registerWorldTypes(&resolver, &pkg, &world, &included_worlds);
+    try registerWorldTypes(&resolver, flat.worlds);
     // Interface types are scoped to that interface's struct namespace.
     // The iface_prefix is the Zig-mangled iface name (e.g.
     // `wasi_http_types`). Resolver lookups prefer same-iface matches,
     // and cross-iface references emit a qualified `<iface>.types.<X>`.
-    for (pkg.interfaces) |iface| {
+    for (visible.interfaces) |iface| {
         const ifp = try ifacePrefixAlloc(gpa, pkg, iface.name);
         defer gpa.free(ifp);
         for (iface.types) |t| try resolver.addWithPrefix(ifp, t);
     }
-    for (pkg.deps) |dep| {
+    for (visible.deps) |dep| {
         for (dep.interfaces) |iface| {
             const ifp = try ifacePrefixAlloc(gpa, dep, iface.name);
             defer gpa.free(ifp);
             for (iface.types) |t| try resolver.addWithPrefix(ifp, t);
         }
     }
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.body == .inline_interface) {
             for (e.body.inline_interface.types) |t| try resolver.addWithPrefix(e.name, t);
-            try registerIfaceUses(&resolver, e.body.inline_interface.uses, e.name, pkg.namespace, pkg.name, gpa);
+            try registerIfaceUses(&resolver, e.body.inline_interface.uses, e.name, item.pkg.namespace, item.pkg.name, gpa);
         }
         // A plain-named import (`import users: store;`) gets its own
         // type namespace under the plain name. Two imports of the same
@@ -3292,7 +3296,7 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         // instances being distinct. Named exports keep the canonical
         // prefix instead.
         if (e.named and e.kind == .import and e.body == .plain) {
-            const lookup = findInterface(&pkg, e.body.plain) orelse continue;
+            const lookup = item.iface.?;
             const ifp = try zigIfaceNameAlloc(gpa, e.name);
             defer gpa.free(ifp);
             for (lookup.iface.types) |t| try resolver.addWithPrefix(ifp, t);
@@ -3303,13 +3307,14 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     // Register `use` items so they resolve as same-iface aliases when
     // referenced (e.g. wasi:http/types `use wasi:io/error.{error as io-error}`
     // adds `io-error` as belonging to wasi_http_types).
-    try registerUseAliases(&resolver, &pkg, gpa);
+    try registerUseAliases(&resolver, visible, gpa);
 
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.kind != .import) continue;
         switch (e.body) {
-            .plain => |p| {
-                const lookup = findInterface(&pkg, p) orelse continue;
+            .plain => {
+                const lookup = item.iface.?;
                 const wasm_iface = try externModuleName(gpa, e, lookup);
                 defer gpa.free(wasm_iface);
                 const prefix = try zigIfaceNameAlloc(gpa, wasm_iface);
@@ -3330,11 +3335,12 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         }
     }
 
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.kind != .@"export") continue;
         switch (e.body) {
-            .plain => |p| {
-                const lookup = findInterface(&pkg, p) orelse continue;
+            .plain => {
+                const lookup = item.iface.?;
                 const prefix = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
                 defer gpa.free(prefix);
                 const wasm_iface = try externModuleName(gpa, e, lookup);
@@ -3373,7 +3379,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         } else try emitTypeDecl(w, &resolver, entry.td);
     }
 
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.kind != .@"export") continue;
         switch (e.body) {
             .func => |f| try emitFuncAliases(w, &resolver, e.name, f),
@@ -3389,8 +3396,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
                     try emitFuncAliases(w, &resolver, prefix, f);
                 }
             },
-            .plain => |p| {
-                const lookup = findInterface(&pkg, p) orelse continue;
+            .plain => {
+                const lookup = item.iface.?;
                 const scope = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
                 defer gpa.free(scope);
                 const saved = resolver.type_scope;
@@ -3424,11 +3431,12 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         for (emitted_structs.items) |s| gpa.free(s);
         emitted_structs.deinit(gpa);
     }
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.kind != .import) continue;
         switch (e.body) {
-            .plain => |p| {
-                const lookup = findInterface(&pkg, p) orelse continue;
+            .plain => {
+                const lookup = item.iface.?;
                 // A plain-named import binds under the plain name.
                 // That name is also its core-import module string.
                 const wasm_iface = try externModuleName(gpa, e, lookup);
@@ -3448,16 +3456,17 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     // Export-only interfaces still need a struct: their thunks reach
     // the types as `<prefix>.types.<name>`. Named exports resolve
     // through the canonical prefix, so emit that one.
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.kind != .@"export") continue;
         switch (e.body) {
-            .plain => |p| {
-                const lookup = findInterface(&pkg, p) orelse continue;
+            .plain => {
+                const lookup = item.iface.?;
                 const prefix = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
                 defer gpa.free(prefix);
                 try maybeEmitTypesOnly(w, &resolver, &emitted_structs, prefix, lookup.pkg.namespace, lookup.pkg.name);
             },
-            .inline_interface => try maybeEmitTypesOnly(w, &resolver, &emitted_structs, e.name, pkg.namespace, pkg.name),
+            .inline_interface => try maybeEmitTypesOnly(w, &resolver, &emitted_structs, e.name, item.pkg.namespace, item.pkg.name),
             else => {},
         }
     }
@@ -3473,7 +3482,7 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
             if (entry.source_iface_prefix.len == 0) continue;
             if (entry.iface_prefix.len != 0 and !containsString(emitted_structs.items, entry.iface_prefix)) continue;
             if (containsString(emitted_structs.items, entry.source_iface_prefix)) continue;
-            const owner = (try findInterfaceByPrefix(gpa, &pkg, entry.source_iface_prefix)) orelse continue;
+            const owner = (try findInterfaceByPrefix(gpa, visible, entry.source_iface_prefix)) orelse continue;
             try emitInterfaceTypesOnly(w, &resolver, entry.source_iface_prefix, owner.pkg.namespace, owner.pkg.name);
             try emitted_structs.append(gpa, try gpa.dupe(u8, entry.source_iface_prefix));
             closed = false;
@@ -3486,7 +3495,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
             \\pub const imports = struct {
             \\
         );
-        for (flat_world.externs) |e| {
+        for (flat.externs) |item| {
+            const e = item.ext;
             if (e.kind != .import) continue;
             if (e.body != .func) continue;
             try emitImportDecl(w, &resolver, e.name, e.name, e.body.func, opts);
@@ -3509,7 +3519,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         \\
     );
 
-    for (flat_world.externs) |e| {
+    for (flat.externs) |item| {
+        const e = item.ext;
         if (e.kind != .@"export") continue;
         switch (e.body) {
             .func => |f| try emitCabiExport(w, &resolver, e.name, e.name, e.name, f),
@@ -3518,8 +3529,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
                 defer resolver.current_export = "";
                 try emitInlineInterfaceExports(w, &resolver, e.name, e.name, iface);
             },
-            .plain => |p| {
-                const lookup = findInterface(&pkg, p) orelse continue;
+            .plain => {
+                const lookup = item.iface.?;
                 const wasm_iface = try externModuleName(gpa, e, lookup);
                 defer gpa.free(wasm_iface);
                 resolver.current_export = wasm_iface;
@@ -3764,16 +3775,12 @@ fn registerUseAliases(resolver: *Resolver, pkg: *const wit.Package, gpa: Allocat
     }
 }
 
-/// Register the types and `use` items of every included world, because
-/// the functions those worlds contribute refer to them.
-fn registerWorldTypes(resolver: *Resolver, pkg: *const wit.Package, world: *const wit.World, visited: *std.ArrayList(*const wit.World)) Error!void {
-    for (visited.items) |seen| if (seen == world) return;
-    try visited.append(resolver.gpa, world);
-    for (world.types) |td| try resolver.add(td);
-    try registerIfaceUses(resolver, world.uses, "", pkg.namespace, pkg.name, resolver.gpa);
-    for (world.includes) |inc| {
-        const found = findWorldWithPkg(pkg, inc.path) orelse continue;
-        try registerWorldTypes(resolver, found.pkg, found.world, visited);
+/// Register the types and `use` items of the world and of every world
+/// it includes, because the functions those worlds contribute refer to them.
+fn registerWorldTypes(resolver: *Resolver, worlds: []const WorldLookup) Error!void {
+    for (worlds) |found| {
+        for (found.world.types) |td| try resolver.add(td);
+        try registerIfaceUses(resolver, found.world.uses, "", found.pkg.namespace, found.pkg.name, resolver.gpa);
     }
 }
 
@@ -4154,114 +4161,204 @@ fn externLocalName(e: wit.Extern, lookup: InterfaceLookup) []const u8 {
     return if (e.named) e.name else lookup.iface.name;
 }
 
-fn findInterface(pkg: *const wit.Package, path: wit.PackagePath) ?InterfaceLookup {
-    const iface_name = path.interface orelse return null;
-    // Cross-package path.
-    if (path.namespace.len != 0 and path.name.len != 0 and
-        !(std.mem.eql(u8, path.namespace, pkg.namespace) and std.mem.eql(u8, path.name, pkg.name)))
-    {
-        for (pkg.deps) |*d| {
-            if (!std.mem.eql(u8, d.namespace, path.namespace)) continue;
-            if (!std.mem.eql(u8, d.name, path.name)) continue;
-            for (d.interfaces) |*i| {
-                if (std.mem.eql(u8, i.name, iface_name)) return .{ .pkg = d, .iface = i };
-            }
-        }
-        return null;
-    }
-    // Same-package path (or sibling-by-name).
-    for (pkg.interfaces) |*i| {
-        if (std.mem.eql(u8, i.name, iface_name)) return .{ .pkg = pkg, .iface = i };
+/// The package a path refers to when it appears inside `ctx`.
+/// A bare path names a sibling in `ctx`.
+/// A qualified path must match a package id exactly, version included, like wasm-tools requires.
+fn findPackage(root: *const wit.Package, ctx: *const wit.Package, path: wit.PackagePath) ?*const wit.Package {
+    if (path.namespace.len == 0) return ctx;
+    if (isPackage(root, path)) return root;
+    for (root.deps) |*dep| {
+        if (isPackage(dep, path)) return dep;
     }
     return null;
 }
 
-fn findWorld(pkg: *const wit.Package, path: wit.PackagePath) ?*const wit.World {
-    const wname = path.interface orelse return null;
-    if (path.namespace.len != 0 and path.name.len != 0 and
-        !(std.mem.eql(u8, path.namespace, pkg.namespace) and std.mem.eql(u8, path.name, pkg.name)))
-    {
-        for (pkg.deps) |*d| {
-            if (!std.mem.eql(u8, d.namespace, path.namespace)) continue;
-            if (!std.mem.eql(u8, d.name, path.name)) continue;
-            for (d.worlds) |*wld| {
-                if (std.mem.eql(u8, wld.name, wname)) return wld;
-            }
-        }
-        return null;
+fn isPackage(pkg: *const wit.Package, path: wit.PackagePath) bool {
+    if (!std.mem.eql(u8, pkg.namespace, path.namespace) or !std.mem.eql(u8, pkg.name, path.name)) return false;
+    const wanted = path.version orelse return pkg.version == null;
+    const version = pkg.version orelse return false;
+    return std.mem.eql(u8, version.text, wanted.text);
+}
+
+/// A bare name can be a file-level alias: `use ns:pkg/iface as name;`
+/// for an interface, or `use sibling as name;` for an interface or world.
+fn followAlias(ctx: *const wit.Package, path: wit.PackagePath) wit.PackagePath {
+    if (path.namespace.len != 0) return path;
+    const name = path.interface orelse return path;
+    for (ctx.uses) |u| {
+        if (u.items != null) continue;
+        const local = u.alias orelse u.path.interface orelse continue;
+        if (std.mem.eql(u8, local, name)) return u.path;
     }
-    for (pkg.worlds) |*wld| {
-        if (std.mem.eql(u8, wld.name, wname)) return wld;
+    return path;
+}
+
+fn findInterface(root: *const wit.Package, ctx: *const wit.Package, path: wit.PackagePath) ?InterfaceLookup {
+    const target = followAlias(ctx, path);
+    const name = target.interface orelse return null;
+    const pkg = findPackage(root, ctx, target) orelse return null;
+    for (pkg.interfaces) |*iface| {
+        if (std.mem.eql(u8, iface.name, name)) return .{ .pkg = pkg, .iface = iface };
     }
     return null;
-}
-
-/// Flatten `include` clauses into the top-level externs list. Recursively
-/// expands transitive includes. Rename clauses are applied as the
-/// extern names of the included world's members.
-fn expandIncludes(gpa: Allocator, pkg: wit.Package, world: wit.World, out: *std.ArrayList(wit.Extern)) Error!void {
-    var visited: std.ArrayList(*const wit.World) = .empty;
-    defer visited.deinit(gpa);
-    try expandIncludesRec(gpa, pkg, &world, out, &visited);
-}
-
-fn expandIncludesRec(
-    gpa: Allocator,
-    pkg: wit.Package,
-    world: *const wit.World,
-    out: *std.ArrayList(wit.Extern),
-    visited: *std.ArrayList(*const wit.World),
-) Error!void {
-    for (visited.items) |v| if (v == world) return; // cycle break
-    try visited.append(gpa, world);
-
-    try out.appendSlice(gpa, world.externs);
-    for (world.includes) |inc| {
-        // Find the world AND its owning package so sibling-form
-        // includes (`include other-world;` with no namespace) inside
-        // a dep package resolve against THAT dep's worlds, not the
-        // user's top-level package.
-        const found = findWorldWithPkg(&pkg, inc.path) orelse continue;
-        var inner_externs: std.ArrayList(wit.Extern) = .empty;
-        defer inner_externs.deinit(gpa);
-        try expandIncludesRec(gpa, found.pkg.*, found.world, &inner_externs, visited);
-        for (inner_externs.items) |e| {
-            var renamed = e;
-            for (inc.renames) |r| {
-                if (std.mem.eql(u8, r.from, e.name)) {
-                    renamed.name = r.to;
-                    break;
-                }
-            }
-            try out.append(gpa, renamed);
-        }
-    }
 }
 
 const WorldLookup = struct { pkg: *const wit.Package, world: *const wit.World };
 
-fn findWorldWithPkg(pkg: *const wit.Package, path: wit.PackagePath) ?WorldLookup {
-    const wname = path.interface orelse return null;
-    if (path.namespace.len != 0 and path.name.len != 0 and
-        !(std.mem.eql(u8, path.namespace, pkg.namespace) and std.mem.eql(u8, path.name, pkg.name)))
-    {
-        for (pkg.deps) |*d| {
-            if (!std.mem.eql(u8, d.namespace, path.namespace)) continue;
-            if (!std.mem.eql(u8, d.name, path.name)) continue;
-            for (d.worlds) |*wld| {
-                if (std.mem.eql(u8, wld.name, wname)) return .{ .pkg = d, .world = wld };
-            }
-        }
-        return null;
+fn findWorld(root: *const wit.Package, ctx: *const wit.Package, path: wit.PackagePath) ?WorldLookup {
+    const target = followAlias(ctx, path);
+    const name = target.interface orelse return null;
+    const pkg = findPackage(root, ctx, target) orelse return null;
+    for (pkg.worlds) |*world| {
+        if (std.mem.eql(u8, world.name, name)) return .{ .pkg = pkg, .world = world };
     }
-    for (pkg.worlds) |*wld| {
-        if (std.mem.eql(u8, wld.name, wname)) return .{ .pkg = pkg, .world = wld };
-    }
-    // Sibling-form fallback when called from a dep context: also try
-    // each dep that contains a world named `wname` whose package the
-    // caller might have meant. (Only safe when the name is unique.)
     return null;
 }
+
+/// An import or export of a world after its includes have been expanded.
+const WorldExtern = struct {
+    ext: wit.Extern,
+    /// Package of the world that declared it.
+    /// Bare names inside the extern, such as `use types.{x}`, resolve there.
+    pkg: *const wit.Package,
+    /// Interface a plain extern refers to.
+    iface: ?InterfaceLookup,
+};
+
+const FlatWorld = struct {
+    externs: []const WorldExtern,
+    /// The world itself followed by every world it includes, each listed once.
+    worlds: []const WorldLookup,
+    /// The root package as the bindings should see it.
+    /// Other versions of the packages the world uses are left out, because
+    /// generated names don't carry versions and their types would shadow the right ones.
+    visible: wit.Package,
+};
+
+/// Expand `include` clauses recursively, applying rename clauses to the included members.
+fn expandIncludes(arena: Allocator, root: *const wit.Package, world: *const wit.World) Error!FlatWorld {
+    var expander: IncludeExpander = .{ .arena = arena, .root = root };
+    const externs = try expander.expand(root, world);
+
+    var used: UsedInterfaces = .{ .arena = arena, .root = root };
+    for (externs) |item| switch (item.ext.body) {
+        .plain => try used.add(item.iface.?),
+        .inline_interface => |iface| try used.addUses(item.pkg, iface.uses),
+        else => {},
+    };
+    for (expander.worlds.items) |found| try used.addUses(found.pkg, found.world.uses);
+    var i: usize = 0;
+    while (i < used.list.items.len) : (i += 1) {
+        const lookup = used.list.items[i];
+        try used.addUses(lookup.pkg, lookup.iface.uses);
+    }
+
+    var visible = root.*;
+    if (used.shadows(root)) visible.interfaces = &.{};
+    var deps: std.ArrayList(wit.Package) = .empty;
+    for (root.deps) |*dep| {
+        if (!used.shadows(dep)) try deps.append(arena, dep.*);
+    }
+    visible.deps = deps.items;
+    return .{ .externs = externs, .worlds = expander.worlds.items, .visible = visible };
+}
+
+/// Interfaces a world depends on, through its externs and `use` statements.
+/// Generated names leave the version out, so a world can only use one
+/// version of each package.
+const UsedInterfaces = struct {
+    arena: Allocator,
+    root: *const wit.Package,
+    list: std.ArrayList(InterfaceLookup) = .empty,
+
+    fn add(self: *UsedInterfaces, lookup: InterfaceLookup) Error!void {
+        for (self.list.items) |seen| {
+            if (seen.iface == lookup.iface) return;
+            if (seen.pkg != lookup.pkg and samePackageName(seen.pkg, lookup.pkg)) return Error.VersionConflict;
+        }
+        try self.list.append(self.arena, lookup);
+    }
+
+    fn addUses(self: *UsedInterfaces, pkg: *const wit.Package, uses: []const wit.Use) Error!void {
+        for (uses) |u| {
+            const items = u.items orelse continue;
+            if (items.len == 0) continue;
+            try self.add(findInterface(self.root, pkg, u.path) orelse return Error.UnknownInterface);
+        }
+    }
+
+    /// Whether the world uses another version of `pkg`.
+    fn shadows(self: *const UsedInterfaces, pkg: *const wit.Package) bool {
+        for (self.list.items) |lookup| {
+            if (lookup.pkg != pkg and samePackageName(lookup.pkg, pkg)) return true;
+        }
+        return false;
+    }
+};
+
+fn samePackageName(a: *const wit.Package, b: *const wit.Package) bool {
+    return std.mem.eql(u8, a.namespace, b.namespace) and std.mem.eql(u8, a.name, b.name);
+}
+
+const IncludeExpander = struct {
+    arena: Allocator,
+    root: *const wit.Package,
+    /// Members of each world already expanded, before the includer's renames.
+    /// Null while the world is still being expanded.
+    expanded: std.AutoHashMapUnmanaged(*const wit.World, ?[]const WorldExtern) = .empty,
+    worlds: std.ArrayList(WorldLookup) = .empty,
+
+    fn expand(self: *IncludeExpander, pkg: *const wit.Package, world: *const wit.World) Error![]const WorldExtern {
+        const slot = try self.expanded.getOrPut(self.arena, world);
+        if (slot.found_existing) return slot.value_ptr.* orelse Error.IncludeCycle;
+        slot.value_ptr.* = null;
+        try self.worlds.append(self.arena, .{ .pkg = pkg, .world = world });
+
+        var members: std.ArrayList(WorldExtern) = .empty;
+        for (world.externs) |ext| {
+            const iface: ?InterfaceLookup = switch (ext.body) {
+                .plain => |path| findInterface(self.root, pkg, path) orelse return Error.UnknownInterface,
+                else => null,
+            };
+            try members.append(self.arena, .{ .ext = ext, .pkg = pkg, .iface = iface });
+        }
+        for (world.includes) |inc| {
+            const found = findWorld(self.root, pkg, inc.path) orelse return Error.UnknownWorld;
+            for (try self.expand(found.pkg, found.world)) |member| {
+                var renamed = member;
+                for (inc.renames) |rename| {
+                    if (std.mem.eql(u8, rename.from, member.ext.name)) {
+                        renamed.ext.name = rename.to;
+                        break;
+                    }
+                }
+                try members.append(self.arena, renamed);
+            }
+        }
+        const merged = try self.merge(members.items);
+        try self.expanded.put(self.arena, world, merged);
+        return merged;
+    }
+
+    /// Keep one copy of an interface reached through several includes, as wasm-tools does.
+    /// Any other name reached twice is a conflict, which wasm-tools rejects as well.
+    /// Merging at every level keeps repeated includes from piling up copies.
+    fn merge(self: *IncludeExpander, members: []WorldExtern) Error![]const WorldExtern {
+        var unnamed: std.AutoHashMapUnmanaged(struct { wit.ExternKind, *const wit.Interface }, void) = .empty;
+        var names: std.EnumArray(wit.ExternKind, std.StringHashMapUnmanaged(void)) = .initFill(.empty);
+        var count: usize = 0;
+        for (members) |item| {
+            if (item.ext.body == .plain and !item.ext.named) {
+                if ((try unnamed.getOrPut(self.arena, .{ item.ext.kind, item.iface.?.iface })).found_existing) continue;
+            } else if ((try names.getPtr(item.ext.kind).getOrPut(self.arena, item.ext.name)).found_existing) {
+                return Error.DuplicateName;
+            }
+            members[count] = item;
+            count += 1;
+        }
+        return members[0..count];
+    }
+};
 
 /// Emit the per-resource exports the canonical ABI expects:
 ///
@@ -5476,4 +5573,209 @@ test "intrinsics namespaces follow WIT names and never meet escaped members" {
         "pub fn drop_(self: _types.r) _abi.Stream {",
         "pub fn intrinsics_drop_(self: _types.r) void {",
     }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
+}
+
+test "world includes retain branch renames and merge interface imports" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package test:includes;
+        \\interface settings { get: func() -> u32; }
+        \\world base { import settings; export value: func() -> u32; }
+        \\world left { include base with { value as left-value } }
+        \\world right { include base with { value as right-value } }
+        \\world demo { include left; include right; }
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[3], .{});
+    defer testing.allocator.free(src);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"left-value\"") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"right-value\"") != null);
+    try testing.expectEqual(1, std.mem.count(u8, src, "pub const test_includes_settings = struct"));
+}
+
+test "world includes resolve interfaces and transitive worlds in dependency packages" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package test:includes;
+        \\world demo { include test:middle/common; }
+        \\package test:middle {
+        \\  world common { include test:base/common; }
+        \\}
+        \\package test:base {
+        \\  interface logger { write: func(); }
+        \\  world common { type num = u32; export value: func() -> num; export logger; }
+        \\}
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
+    defer testing.allocator.free(src);
+    try testing.expect(std.mem.indexOf(u8, src, "pub const num = u32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn value() i32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"test:base/logger#write\"") != null);
+}
+
+test "inline interfaces from an included dependency world resolve uses in their own package" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package test:includes;
+        \\world demo { include test:base/common; }
+        \\package test:base {
+        \\  interface types { type num = u32; }
+        \\  world common {
+        \\    import cfg: interface { use types.{num}; get: func() -> num; }
+        \\    export run: interface { use types.{num}; go: func(n: num); }
+        \\  }
+        \\}
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
+    defer testing.allocator.free(src);
+    try testing.expectEqual(2, std.mem.count(u8, src, "pub const num = _root.test_base_types.types.num;"));
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn get() _root.test_base_types.types.num") != null);
+}
+
+test "included worlds bind the interface version they name" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package test:includes;
+        \\world demo { include test:lib/base@2.0.0; }
+        \\package test:lib@1.0.0 {
+        \\  interface log { type level = u32; write: func(msg: string, level: level); }
+        \\  world base { import log; }
+        \\}
+        \\package test:lib@2.0.0 {
+        \\  interface log { type level = u8; write: func(msg: string, level: level); }
+        \\  world base { import log; }
+        \\}
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
+    defer testing.allocator.free(src);
+    try testing.expect(std.mem.indexOf(u8, src, "\"test:lib/log@2.0.0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "@1.0.0") == null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub const level = u8;") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub const level = u32;") == null);
+}
+
+test "worlds that cannot be flattened are rejected" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Error, []const u8 }{
+        .{ Error.UnknownWorld, "package test:a; world demo { include test:absent/common; }" },
+        .{ Error.UnknownInterface, "package test:a; world demo { import absent; }" },
+        .{
+            Error.DuplicateName,
+            \\package test:a;
+            \\world base { export value: func() -> u32; }
+            \\world left { include base; }
+            \\world right { include base; }
+            \\world demo { include left; include right; }
+        },
+        .{
+            Error.VersionConflict,
+            \\package test:a;
+            \\world demo { import test:lib/log@1.0.0; include test:lib/base@2.0.0; }
+            \\package test:lib@1.0.0 { interface log { write: func(); } }
+            \\package test:lib@2.0.0 { interface log { write: func(); } world base { import log; } }
+        },
+        .{
+            Error.VersionConflict,
+            \\package test:a;
+            \\world demo {
+            \\  import new: interface { use test:lib/data@2.0.0.{num}; get: func() -> num; }
+            \\  import old: interface { use test:lib/data@1.0.0.{num}; get: func() -> num; }
+            \\}
+            \\package test:lib@1.0.0 { interface data { type num = u32; } }
+            \\package test:lib@2.0.0 { interface data { type num = u64; } }
+        },
+        .{
+            Error.UnknownInterface,
+            \\package test:a;
+            \\world demo { import api: interface { use test:lib/data@2.0.0.{num}; get: func() -> num; } }
+            \\package test:lib@1.0.0 { interface data { type num = u32; } }
+        },
+        .{ Error.IncludeCycle, "package test:a; world demo { include demo; }" },
+    }) |case| {
+        const pkg = try wit.parse(a, case[1]);
+        try testing.expectError(case[0], generateWorld(testing.allocator, pkg, pkg.worlds[pkg.worlds.len - 1], .{}));
+    }
+}
+
+test "file-level use aliases name interfaces for world imports" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package test:includes;
+        \\use test:lib/log@2.0.0 as l;
+        \\world demo { import l; }
+        \\package test:lib@2.0.0 { interface log { write: func(msg: string, level: u8); } }
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
+    defer testing.allocator.free(src);
+    try testing.expect(std.mem.indexOf(u8, src, "pub const test_lib_log = struct") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "\"test:lib/log@2.0.0\"") != null);
+}
+
+test "world flattening follows local aliases and ignores unused package versions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{
+            \\package t:lib@1.0.0;
+            \\interface data { type num = u32; }
+            \\world demo { import t:lib/data@2.0.0; }
+            \\package t:lib@2.0.0 { interface data { type num = u64; get: func() -> num; } }
+            ,
+            "pub const num = u64;",
+            "pub const num = u32;",
+        },
+        .{
+            \\package t:main;
+            \\world demo { use t:lib/data@1.0.0.{}; import t:lib/data@2.0.0; }
+            \\package t:lib@1.0.0 { interface data { type num = u32; } }
+            \\package t:lib@2.0.0 { interface data { type num = u64; get: func() -> num; } }
+            ,
+            "pub const num = u64;",
+            "pub const num = u32;",
+        },
+        .{
+            \\package t:main;
+            \\use data as local;
+            \\interface data { get: func() -> u32; }
+            \\world demo { import local; }
+            ,
+            "pub const t_main_data = struct",
+            null,
+        },
+        .{
+            \\package t:main;
+            \\use base as local;
+            \\world base { export answer: func() -> u32; }
+            \\world demo { include local; }
+            ,
+            "export fn answer() i32",
+            null,
+        },
+    }) |case| {
+        const pkg = try wit.parse(a, case[0]);
+        const src = try generateWorld(testing.allocator, pkg, pkg.worlds[pkg.worlds.len - 1], .{});
+        defer testing.allocator.free(src);
+        try testing.expect(std.mem.indexOf(u8, src, case[1]) != null);
+        if (case[2]) |absent| try testing.expect(std.mem.indexOf(u8, src, absent) == null);
+    }
+}
+
+test "repeated includes are merged at every level" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var wit_src: std.Io.Writer.Allocating = .init(arena.allocator());
+    const w = &wit_src.writer;
+    try w.writeAll("package t:main;\ninterface api { get: func(); }\nworld w0 { import api; }\n");
+    for (1..41) |i| try w.print("world w{d} {{ include w{d}; include w{d}; }}\n", .{ i, i - 1, i - 1 });
+    const pkg = try wit.parse(arena.allocator(), wit_src.written());
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[40], .{});
+    defer testing.allocator.free(src);
+    try testing.expectEqual(1, std.mem.count(u8, src, "pub const t_main_api = struct"));
 }

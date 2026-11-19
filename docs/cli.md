@@ -95,10 +95,11 @@ The CLI exits with a non-zero status, so build scripts can detect the failure.
 
 `gen` needs everything the world refers to in the same file.
 A `use` of a type from a missing package fails with
-`error: UnknownType`, but an imported or exported interface that is
-missing is silently left out of the bindings.
-If the generated file is suspiciously small, check that you passed the
-flattened WIT (see [the WASI doc](wasi.md)).
+`error: UnknownType`.
+A missing interface or included world fails with
+`error: UnknownInterface` or `error: UnknownWorld`.
+When you see one of these, pass the flattened WIT instead (see
+[the WASI doc](wasi.md)).
 
 ### What `gen` actually emits
 
