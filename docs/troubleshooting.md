@@ -50,14 +50,20 @@ Package versions must match exactly, as with `wasm-tools`.
 
 ### `error: DuplicateName`
 
-Two includes brought in the same function or named import, typically because two included worlds both include a third one.
+Two includes brought in the same function, named import or world-level type, typically because two included worlds both include a third one.
 `wasm-tools` rejects this as well.
-Rename one side with `include ... with { name as other-name }`.
+Rename one side with `include ... with { name as other-name }`, which also works for world-level types.
 
 ### `error: VersionConflict`
 
 The world uses two versions of the same package, possibly through a `use` deep inside one of its interfaces.
 See [limitations.md](limitations.md#two-versions-of-the-same-package-in-one-world).
+
+### `error: ReservedExportName`
+
+The world exports a function called `memory` directly, not through an interface.
+The core module already exports its memory under that name, so the two clash.
+Rename the function, make it `async`, or move it into an interface.
 
 ### `error: IncludeCycle`
 

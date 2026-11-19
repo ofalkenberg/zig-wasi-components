@@ -40,6 +40,24 @@ The matching `resources.counter` namespace has the helpers:
 
 See [resources.md](resources.md).
 
+### When two names collide
+
+WIT keeps interfaces, imports, exports and world types apart, but in Zig they all end up in the same file, where `-`, `:` and `/` all turn into `_`.
+So `import t-dep-api: interface { ... }` and `import t:dep/api;` would both want to be `bindings.t_dep_api`.
+
+When that happens, the first one keeps the name and the next one gets `__2` (then `__3`, and so on).
+Here, the inline interface becomes `bindings.t_dep_api__2`.
+
+The order is fixed.
+Exported functions come first, because the host finds them by name.
+Then come `bindings.imports`, interfaces in file order, imports before exports, world types, and finally the result aliases and stream intrinsics.
+
+For example, if a world imports and exports an inline interface called `api`, you call the import through `bindings.api`, and the export's types live in `bindings.api__2`.
+You still implement the export as `wit_exports.api`.
+
+Most worlds never run into this, since a name only changes when it would clash.
+The generated code's own parameters and locals all start with `_`, which no WIT name can, so they never get in the way.
+
 ## The `wit_exports` contract
 
 Your code must export a single declaration:
@@ -61,6 +79,7 @@ Here's how WIT export names map to Zig function names:
 - Functions in an exported interface go inside a struct named after
   the interface: `export wasi:cli/run@0.2.6;` expects
   `wit_exports.run.run`.
+  If two exported interfaces share a name, like `t:a/api` and `t:b/api`, both use their full id instead: `wit_exports.t_a_api` and `wit_exports.t_b_api`.
 - Method-receiver functions on resources go inside a nested struct.
   `interface counters { resource counter { increment: func(); } }`
   expects `wit_exports.counters.counter.increment(self: *State)`.

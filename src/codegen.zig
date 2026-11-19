@@ -51,6 +51,7 @@ pub const Error = error{
     DuplicateName,
     VersionConflict,
     IncludeCycle,
+    ReservedExportName,
     OutOfMemory,
 } || std.Io.Writer.Error;
 
@@ -112,6 +113,8 @@ const Resolver = struct {
     /// Core instance name selecting the implementation for this export's borrows.
     current_export: []const u8 = "",
     exported_resources: std.ArrayList(ExportedResource) = .empty,
+    /// Names already taken in the generated file.
+    names: *Names,
     /// Distinct iface prefix strings owned by this resolver. Entries'
     /// `iface_prefix` slices are interned into this list so they stay
     /// valid for the resolver's lifetime, regardless of where the
@@ -126,10 +129,6 @@ const Resolver = struct {
     /// thunk sits at file scope, but a `use`d record still resolves its
     /// fields in the interface that defines them.
     type_scope: []const u8 = "",
-    /// Package context for the currently-emitting iface, used to
-    /// resolve sibling-form `use` clauses (`use other_iface.{X};`).
-    current_pkg_namespace: []const u8 = "",
-    current_pkg_name: []const u8 = "",
 
     pub const Entry = struct {
         /// Interface this type belongs to, expressed as the Zig-mangled
@@ -137,10 +136,8 @@ const Resolver = struct {
         /// world-scope or pkg-scope types.
         iface_prefix: []const u8 = "",
         td: wit.TypeDef,
-        /// True for entries synthesized from `use` clauses. Used by
-        /// emitNamedTypeRef to recognise the name in iface scope, but
-        /// the actual alias decl is written explicitly via
-        /// emitUseAliases with a qualified cross-iface reference.
+        /// True for entries that come from `use` items.
+        /// They point to the type in the interface that defines it.
         is_use_alias: bool = false,
         /// For use-alias entries, the source iface's Zig-mangled
         /// prefix, used when emitting the alias decl.
@@ -212,6 +209,10 @@ const Resolver = struct {
         return entry;
     }
 
+    fn worldTypeName(self: *Resolver, wit_name: []const u8) []const u8 {
+        return self.names.world_types.get(wit_name) orelse wit_name;
+    }
+
     fn add(self: *Resolver, t: wit.TypeDef) Allocator.Error!void {
         return self.addWithPrefix("", t);
     }
@@ -225,6 +226,21 @@ const Resolver = struct {
         // entry stays valid for the lifetime of the resolver.
         const ifp_owned = if (iface_prefix.len == 0) "" else try self.internPrefix(iface_prefix);
         try self.entries.append(self.gpa, .{ .iface_prefix = ifp_owned, .td = t });
+    }
+
+    /// Add a `use` item as an alias that points back to the type in its own interface.
+    /// If the name is already there, the first one wins.
+    fn addUseAlias(self: *Resolver, iface_prefix: []const u8, local: []const u8, source_prefix: []const u8, source_name: []const u8) Allocator.Error!void {
+        const prefix = try self.internPrefix(iface_prefix);
+        const name = try self.internPrefix(local);
+        if (self.findInScope(prefix, name) != null) return;
+        try self.entries.append(self.gpa, .{
+            .iface_prefix = prefix,
+            .td = .{ .name = name, .body = .{ .alias = .{ .kind = .{ .named = "" } } } },
+            .is_use_alias = true,
+            .source_iface_prefix = try self.internPrefix(source_prefix),
+            .source_name = try self.internPrefix(source_name),
+        });
     }
 
     fn internPrefix(self: *Resolver, s: []const u8) Allocator.Error![]const u8 {
@@ -267,34 +283,6 @@ const Resolver = struct {
             self.resolver.type_scope = self.previous;
         }
     };
-
-    /// Package context travels with the interface scope, because a
-    /// sibling-form `use` resolves against the interface's own package.
-    const IfaceScope = struct {
-        resolver: *Resolver,
-        previous_scope: []const u8,
-        previous_namespace: []const u8,
-        previous_name: []const u8,
-
-        fn deinit(self: IfaceScope) void {
-            self.resolver.type_scope = self.previous_scope;
-            self.resolver.current_pkg_namespace = self.previous_namespace;
-            self.resolver.current_pkg_name = self.previous_name;
-        }
-    };
-
-    fn enterIface(self: *Resolver, prefix: []const u8, pkg_ns: []const u8, pkg_name: []const u8) IfaceScope {
-        const scope: IfaceScope = .{
-            .resolver = self,
-            .previous_scope = self.type_scope,
-            .previous_namespace = self.current_pkg_namespace,
-            .previous_name = self.current_pkg_name,
-        };
-        self.type_scope = prefix;
-        self.current_pkg_namespace = pkg_ns;
-        self.current_pkg_name = pkg_name;
-        return scope;
-    }
 
     fn enterType(self: *Resolver, name: []const u8) ?TypeScope {
         const entry = self.resolveEntry(name) orelse return null;
@@ -573,18 +561,18 @@ fn lowerCoerce(have: CoreType, want: CoreType) struct { pre: []const u8, post: [
 fn emitSlotAs(w: *std.Io.Writer, slots: []const CoreType, idx: usize, want: CoreType) Error!void {
     const have: CoreType = if (idx < slots.len) slots[idx] else want;
     if (have == want) {
-        try w.print("p{d}", .{idx});
+        try w.print("_f{d}", .{idx});
         return;
     }
     switch (have) {
         .i64 => switch (want) {
-            .i32 => try w.print("@as(i32, @truncate(p{d}))", .{idx}),
-            .f32 => try w.print("@as(f32, @bitCast(@as(i32, @truncate(p{d}))))", .{idx}),
-            .f64 => try w.print("@as(f64, @bitCast(p{d}))", .{idx}),
+            .i32 => try w.print("@as(i32, @truncate(_f{d}))", .{idx}),
+            .f32 => try w.print("@as(f32, @bitCast(@as(i32, @truncate(_f{d}))))", .{idx}),
+            .f64 => try w.print("@as(f64, @bitCast(_f{d}))", .{idx}),
             else => return Error.Unsupported,
         },
         .i32 => switch (want) {
-            .f32 => try w.print("@as(f32, @bitCast(p{d}))", .{idx}),
+            .f32 => try w.print("@as(f32, @bitCast(_f{d}))", .{idx}),
             else => return Error.Unsupported,
         },
         else => return Error.Unsupported,
@@ -760,9 +748,7 @@ fn jointLayoutWithLeading(r: *Resolver, leading: Layout, params: []const wit.Par
 
 fn emitParamType(w: *std.Io.Writer, r: *Resolver, alias_prefix: []const u8, p: wit.Param) Error!void {
     if (needsAlias(p.ty.kind)) {
-        try zigIdentPart(w, alias_prefix);
-        try w.writeAll("_");
-        try zigIdentPart(w, p.name);
+        try emitAliasName(w, r, alias_prefix, .{ .param = p.name });
     } else {
         try emitTypeRef(w, r, p.ty);
     }
@@ -818,7 +804,7 @@ fn emitLiftedParam(w: *std.Io.Writer, r: *Resolver, alias_prefix: ?[]const u8, p
 /// canonical argument area or the flat slots.
 fn emitLiftedParams(w: *std.Io.Writer, r: *Resolver, alias_prefix: ?[]const u8, f: wit.Func, indirect: bool, flat_params: []const CoreType) Error!void {
     if (indirect) {
-        try w.writeAll("    const _args_base: usize = @intCast(@as(u32, @bitCast(args_ptr)));\n");
+        try w.writeAll("    const _args_base: usize = @intCast(@as(u32, @bitCast(_args_ptr)));\n");
         var offset: u32 = 0;
         for (f.params) |p| {
             const l = try layoutOf(r, p.ty);
@@ -1257,8 +1243,8 @@ fn emitFuncAliases(w: *std.Io.Writer, r: *Resolver, fn_prefix: []const u8, f: wi
         const ty = f.results[0].ty;
         if (needsAlias(ty.kind)) {
             try w.writeAll("pub const ");
-            try zigIdentPart(w, fn_prefix);
-            try w.writeAll("_result = ");
+            try emitAliasName(w, r, fn_prefix, .result);
+            try w.writeAll(" = ");
             try emitTypeRef(w, r, ty);
             try w.writeAll(";\n");
         }
@@ -1266,9 +1252,7 @@ fn emitFuncAliases(w: *std.Io.Writer, r: *Resolver, fn_prefix: []const u8, f: wi
     for (f.params) |p| {
         if (!needsAlias(p.ty.kind)) continue;
         try w.writeAll("pub const ");
-        try zigIdentPart(w, fn_prefix);
-        try w.writeAll("_");
-        try zigIdentPart(w, p.name);
+        try emitAliasName(w, r, fn_prefix, .{ .param = p.name });
         try w.writeAll(" = ");
         try emitTypeRef(w, r, p.ty);
         try w.writeAll(";\n");
@@ -1299,10 +1283,10 @@ fn emitDocs(w: *std.Io.Writer, docs: []const u8, indent: []const u8) Error!void 
     }
 }
 
-fn emitTypeDecl(w: *std.Io.Writer, r: *Resolver, t: wit.TypeDef) Error!void {
+fn emitTypeDecl(w: *std.Io.Writer, r: *Resolver, decl_name: []const u8, t: wit.TypeDef) Error!void {
     try emitDocs(w, t.docs, "    ");
     try w.writeAll("pub const ");
-    try zigIdent(w, t.name);
+    try zigIdent(w, decl_name);
     try w.writeAll(" = ");
     switch (t.body) {
         .record => |fields| {
@@ -1439,11 +1423,10 @@ fn emitTypeRef(w: *std.Io.Writer, r: *Resolver, t: wit.TypeRef) Error!void {
 fn emitNamedTypeRef(w: *std.Io.Writer, r: *Resolver, name: []const u8) Error!void {
     const entry = r.resolveEntry(name) orelse return Error.UnknownType;
     const owner = entry.iface_prefix;
-    if (owner.len != 0) {
-        try w.writeAll("_root.");
-        try zigIdent(w, owner);
-        try w.writeAll(".types.");
-    }
+    if (owner.len == 0) return zigIdent(w, r.worldTypeName(entry.td.name));
+    try w.writeAll("_root.");
+    try zigIdent(w, owner);
+    try w.writeAll(".types.");
     try zigIdent(w, entry.td.name);
 }
 
@@ -2320,7 +2303,7 @@ fn emitImportDecl(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_name: [
         try emitLowerImportSlots(w, r, p.ty, expr_buf, &arg_idx);
     }
     try w.writeAll("        ");
-    if (!indirect_results and flat_results.items.len == 1) try w.writeAll("const p0 = ");
+    if (!indirect_results and flat_results.items.len == 1) try w.writeAll("const _f0 = ");
     try w.writeAll("_import_");
     try zigIdentPart(w, name);
     try w.writeAll(".*(");
@@ -2354,7 +2337,9 @@ fn emitImportDecl(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_name: [
     // of *sync* functions that traffic in stream/future handles
     // (`read-via-stream: func() -> tuple<stream<u8>, future<…>>`), so
     // these are not an async-only concern.
-    try emitFuncStreamFutureIntrinsics(w, r, opts.import_module, name, name, f);
+    const namespace = try intrinsicsNameAlloc(r.gpa, name);
+    defer r.gpa.free(namespace);
+    try emitFuncStreamFutureIntrinsics(w, r, opts.import_module, name, namespace, f);
 }
 
 /// Emit an async-lowered import. The host function is called via the
@@ -2505,11 +2490,13 @@ fn emitImportDeclAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_na
     // {…};` — for an import wrapper we're already inside the iface
     // struct, so the same emit works (the namespace becomes a nested
     // `pub const intrinsics_<name> = struct {…};`).
-    try emitFuncStreamFutureIntrinsics(w, r, opts.import_module, name, name, f);
+    const namespace = try intrinsicsNameAlloc(r.gpa, name);
+    defer r.gpa.free(namespace);
+    try emitFuncStreamFutureIntrinsics(w, r, opts.import_module, name, namespace, f);
 }
 
-fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: []const u8, alias_prefix: []const u8, f: wit.Func) Error!void {
-    if (f.is_async) return emitCabiExportAsync(w, r, name, dispatch, alias_prefix, f);
+fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: []const u8, f: wit.Func) Error!void {
+    if (f.is_async) return emitCabiExportAsync(w, r, name, dispatch, f);
     if (f.results.len > 1) return Error.Unsupported;
 
     const gpa = std.heap.page_allocator;
@@ -2528,11 +2515,11 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
     try zigExportIdent(w, name);
     try w.writeAll("(");
     if (indirect_params) {
-        try w.writeAll("args_ptr: i32");
+        try w.writeAll("_args_ptr: i32");
     } else {
         for (flat_params.items, 0..) |t, i| {
             if (i != 0) try w.writeAll(", ");
-            try w.print("p{d}: {s}", .{ i, t.zigName() });
+            try w.print("_f{d}: {s}", .{ i, t.zigName() });
         }
     }
     try w.writeAll(") ");
@@ -2546,7 +2533,7 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
     try w.writeAll(" {\n");
     try w.writeAll("    _realloc_state.enterTask();\n");
 
-    try emitLiftedParams(w, r, alias_prefix, f, indirect_params, flat_params.items);
+    try emitLiftedParams(w, r, dispatch, f, indirect_params, flat_params.items);
 
     if (f.results.len == 0) {
         try w.writeAll("    _exports.");
@@ -2601,7 +2588,7 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
 ///     `start` and `[callback]` runs `step`. The returned `abi.Step`
 ///     picks the next CallbackCode, and the user calls the generated
 ///     `taskReturn` thunk at the right point in the machine.
-fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: []const u8, alias_prefix: []const u8, f: wit.Func) Error!void {
+fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: []const u8, f: wit.Func) Error!void {
     if (f.results.len > 1) return Error.Unsupported;
     const gpa = std.heap.page_allocator;
     var flat_params: std.ArrayList(CoreType) = .empty;
@@ -2642,7 +2629,7 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     defer tr_ident_buf.deinit();
     try tr_ident_buf.writer.writeAll("_task_return_");
     try zigSanitizeIdent(&tr_ident_buf.writer, name);
-    const tr_ident = tr_ident_buf.writer.buffered();
+    const tr_ident = try r.names.claim(tr_ident_buf.writer.buffered());
     try w.print("const {s} = @extern(*const fn (", .{tr_ident});
     if (indirect_results) {
         try w.writeAll("i32");
@@ -2664,14 +2651,13 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     defer tr_helper_buf.deinit();
     try tr_helper_buf.writer.writeAll("_task_return_helper_");
     try zigSanitizeIdent(&tr_helper_buf.writer, name);
-    const tr_helper = tr_helper_buf.writer.buffered();
+    const tr_helper = try r.names.claim(tr_helper_buf.writer.buffered());
 
     try w.print("fn {s}(", .{tr_helper});
     if (f.results.len == 1) {
         try w.writeAll("_value: ");
         if (needsAlias(f.results[0].ty.kind)) {
-            try zigIdentPart(w, alias_prefix);
-            try w.writeAll("_result");
+            try emitAliasName(w, r, dispatch, .result);
         } else {
             try emitTypeRef(w, r, f.results[0].ty);
         }
@@ -2689,17 +2675,17 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     try zigExportAsyncLiftIdent(w, name);
     try w.writeAll("(");
     if (indirect_params) {
-        try w.writeAll("args_ptr: i32");
+        try w.writeAll("_args_ptr: i32");
     } else {
         for (flat_params.items, 0..) |t, i| {
             if (i != 0) try w.writeAll(", ");
-            try w.print("p{d}: {s}", .{ i, t.zigName() });
+            try w.print("_f{d}: {s}", .{ i, t.zigName() });
         }
     }
     try w.writeAll(") i32 {\n");
     try w.writeAll("    _realloc_state.enterTask();\n");
 
-    try emitLiftedParams(w, r, alias_prefix, f, indirect_params, flat_params.items);
+    try emitLiftedParams(w, r, dispatch, f, indirect_params, flat_params.items);
 
     // Two-way dispatch on the user's export. If they wrote a plain
     // `pub fn fname(args) Result` we take the eager path: invoke,
@@ -2771,7 +2757,7 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     // step, `lift_outcome()` picks the new code, otherwise EXIT.
     try w.writeAll("export fn ");
     try zigExportAsyncCallbackIdent(w, name);
-    try w.writeAll("(event0: i32, p1: i32, p2: i32) i32 {\n");
+    try w.writeAll("(_event0: i32, _event1: i32, _event2: i32) i32 {\n");
     try w.writeAll("    if (comptime @typeInfo(@TypeOf(_exports.");
     try emitDispatchPath(w, dispatch);
     try w.writeAll(")) == .type) {\n");
@@ -2780,10 +2766,10 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     try w.writeAll(";\n");
     try w.writeAll("        const _Slots = _abi.StateSlots(_Sm.State);\n");
     try w.writeAll("        const _state = _Slots.current();\n");
-    try w.writeAll("        const _step = _Sm.step(_state, @as(_abi.Event, @enumFromInt(@as(u32, @bitCast(event0)))), @as(u32, @bitCast(p1)), @as(u32, @bitCast(p2)));\n");
+    try w.writeAll("        const _step = _Sm.step(_state, @as(_abi.Event, @enumFromInt(@as(u32, @bitCast(_event0)))), @as(u32, @bitCast(_event1)), @as(u32, @bitCast(_event2)));\n");
     try emitStepDispatch(w);
     try w.writeAll("    } else {\n");
-    try w.writeAll("        _ = .{ event0, p1, p2 };\n");
+    try w.writeAll("        _ = .{ _event0, _event1, _event2 };\n");
     try w.writeAll("        _ = _abi.async_cleanup.run();\n");
     try emitCleanupOutcomeEpilogue(w);
     try w.writeAll("    }\n}\n\n");
@@ -2791,7 +2777,9 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     // Per-function stream/future intrinsics live in `[export]<iface>`.
     // Their link_name suffix uses the bare WIT function name, not the
     // <iface>#<func> form.
-    try emitFuncStreamFutureIntrinsics(w, r, tr_module, tr_func, name, f);
+    const namespace = try intrinsicsNameAlloc(r.gpa, name);
+    defer r.gpa.free(namespace);
+    try emitFuncStreamFutureIntrinsics(w, r, tr_module, tr_func, try r.names.claim(namespace), f);
 }
 
 /// Emit the tail that closes the eager branch of both `[async-lift]`
@@ -3017,21 +3005,25 @@ fn emitFuncStreamFutureIntrinsics(
     /// — wit-component's intrinsic name uses the bare WIT function
     /// name as the suffix on each link_name).
     wit_func_name: []const u8,
-    /// A name unique within the enclosing struct, sanitized and
-    /// prefixed here into the outer `pub const intrinsics_<ns_base> =
-    /// struct { … };` slot.
-    ns_base: []const u8,
+    /// Name of the `intrinsics_*` struct, unique in its scope.
+    namespace: []const u8,
     f: wit.Func,
 ) Error!void {
     var occ = try findStreamFutureOccurrences(r.gpa, r, f);
     defer occ.deinit(r.gpa);
     if (occ.items.len == 0) return;
 
-    try w.writeAll("pub const intrinsics_");
-    try zigSanitizeIdent(w, ns_base);
-    try w.writeAll(" = struct {\n");
+    try w.print("pub const {s} = struct {{\n", .{namespace});
     for (occ.items) |o| try emitOnePayloadIntrinsicSet(w, r, module, wit_func_name, o);
     try w.writeAll("};\n\n");
+}
+
+fn intrinsicsNameAlloc(allocator: Allocator, base: []const u8) Error![]u8 {
+    var name: std.Io.Writer.Allocating = .init(allocator);
+    errdefer name.deinit();
+    try name.writer.writeAll("intrinsics_");
+    try zigSanitizeIdent(&name.writer, base);
+    return name.toOwnedSlice();
 }
 
 fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u8, wit_func_name: []const u8, o: PayloadOccurrence) Error!void {
@@ -3081,9 +3073,9 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
     try w.writeAll(" };\n\n");
 
     try w.print("        pub fn new() Ends {{\n", .{});
-    try w.print("            const packed_val: u64 = @bitCast(@\"[{s}-new-{d}]{s}\"());\n", .{ verb, o.index, wit_func_name });
-    try w.writeAll("            const ends = _abi.StreamEndsI64.unpack(packed_val);\n");
-    try w.writeAll("            return .{ .readable = @enumFromInt(ends.readable), .writable = @enumFromInt(ends.writable) };\n");
+    try w.print("            const _packed: u64 = @bitCast(@\"[{s}-new-{d}]{s}\"());\n", .{ verb, o.index, wit_func_name });
+    try w.writeAll("            const _ends = _abi.StreamEndsI64.unpack(_packed);\n");
+    try w.writeAll("            return .{ .readable = @enumFromInt(_ends.readable), .writable = @enumFromInt(_ends.writable) };\n");
     try w.writeAll("        }\n\n");
 
     // Typed read/write pass `&T` straight to the canon built-in, which
@@ -3095,36 +3087,36 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
     if (isScalarPayload(r, o.payload)) {
         if (o.kind == .stream) {
             // read/write take element-count, NOT byte-count (per spec).
-            try w.print("        pub fn read(handle: _abi.Stream, buf: []T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[stream-read-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(buf.ptr)), @intCast(buf.len)));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn read(_handle: _abi.Stream, _buf: []T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[stream-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
 
-            try w.print("        pub fn write(handle: _abi.Stream, buf: []const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[stream-write-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(buf.ptr)), @intCast(buf.len)));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn write(_handle: _abi.Stream, _buf: []const T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[stream-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
 
-            try w.print("        pub fn readAsync(handle: _abi.Stream, buf: []T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][stream-read-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(buf.ptr)), @intCast(buf.len)));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn readAsync(_handle: _abi.Stream, _buf: []T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][stream-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
 
-            try w.print("        pub fn writeAsync(handle: _abi.Stream, buf: []const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][stream-write-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(buf.ptr)), @intCast(buf.len)));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn writeAsync(_handle: _abi.Stream, _buf: []const T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][stream-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
         } else {
-            try w.print("        pub fn read(handle: _abi.Future, dst: *T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[future-read-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(dst))));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn read(_handle: _abi.Future, _dst: *T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[future-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_dst))));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
 
-            try w.print("        pub fn write(handle: _abi.Future, value: *const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[future-write-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(value))));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn write(_handle: _abi.Future, _value: *const T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[future-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_value))));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
 
-            try w.print("        pub fn readAsync(handle: _abi.Future, dst: *T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][future-read-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(dst))));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn readAsync(_handle: _abi.Future, _dst: *T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][future-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_dst))));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
 
-            try w.print("        pub fn writeAsync(handle: _abi.Future, value: *const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][future-write-{d}]{s}\"(@intFromEnum(handle), @intCast(@intFromPtr(value))));\n", .{ o.index, wit_func_name });
+            try w.print("        pub fn writeAsync(_handle: _abi.Future, _value: *const T) _abi.CopyOutcome {{\n", .{});
+            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][future-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_value))));\n", .{ o.index, wit_func_name });
             try w.writeAll("        }\n\n");
         }
     }
@@ -3134,8 +3126,8 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
     // correct path for payloads whose canonical element layout differs
     // from their Zig layout (strings, records, variants with payloads).
     const handle_ty = if (o.kind == .stream) "Stream" else "Future";
-    const n_param = if (o.kind == .stream) ", n: u32" else "";
-    const n_arg = if (o.kind == .stream) ", n" else "";
+    const n_param = if (o.kind == .stream) ", _n: u32" else "";
+    const n_arg = if (o.kind == .stream) ", _n" else "";
     const raw_variants = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "readRaw", "read", "" },
         .{ "writeRaw", "write", "" },
@@ -3143,8 +3135,8 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
         .{ "writeRawAsync", "write", "[async-lower]" },
     };
     for (raw_variants) |v| {
-        try w.print("        pub fn {s}(handle: _abi.{s}, ptr: usize{s}) _abi.CopyOutcome {{\n", .{ v[0], handle_ty, n_param });
-        try w.print("            return _abi.CopyOutcome.unpack(@\"{s}[{s}-{s}-{d}]{s}\"(@intFromEnum(handle), @intCast(ptr){s}));\n", .{ v[2], verb, v[1], o.index, wit_func_name, n_arg });
+        try w.print("        pub fn {s}(_handle: _abi.{s}, _ptr: usize{s}) _abi.CopyOutcome {{\n", .{ v[0], handle_ty, n_param });
+        try w.print("            return _abi.CopyOutcome.unpack(@\"{s}[{s}-{s}-{d}]{s}\"(@intFromEnum(_handle), @intCast(_ptr){s}));\n", .{ v[2], verb, v[1], o.index, wit_func_name, n_arg });
         try w.writeAll("        }\n\n");
     }
 
@@ -3164,20 +3156,20 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
         try w.writeAll("        }\n\n");
     }
 
-    try w.print("        pub fn cancelRead(handle: _abi.{s}) _abi.CopyOutcome {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
-    try w.print("            return _abi.CopyOutcome.unpack(@\"[{s}-cancel-read-{d}]{s}\"(@intFromEnum(handle)));\n", .{ verb, o.index, wit_func_name });
+    try w.print("        pub fn cancelRead(_handle: _abi.{s}) _abi.CopyOutcome {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
+    try w.print("            return _abi.CopyOutcome.unpack(@\"[{s}-cancel-read-{d}]{s}\"(@intFromEnum(_handle)));\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("        }\n\n");
 
-    try w.print("        pub fn cancelWrite(handle: _abi.{s}) _abi.CopyOutcome {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
-    try w.print("            return _abi.CopyOutcome.unpack(@\"[{s}-cancel-write-{d}]{s}\"(@intFromEnum(handle)));\n", .{ verb, o.index, wit_func_name });
+    try w.print("        pub fn cancelWrite(_handle: _abi.{s}) _abi.CopyOutcome {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
+    try w.print("            return _abi.CopyOutcome.unpack(@\"[{s}-cancel-write-{d}]{s}\"(@intFromEnum(_handle)));\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("        }\n\n");
 
-    try w.print("        pub fn dropReadable(handle: _abi.{s}) void {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
-    try w.print("            @\"[{s}-drop-readable-{d}]{s}\"(@intFromEnum(handle));\n", .{ verb, o.index, wit_func_name });
+    try w.print("        pub fn dropReadable(_handle: _abi.{s}) void {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
+    try w.print("            @\"[{s}-drop-readable-{d}]{s}\"(@intFromEnum(_handle));\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("        }\n\n");
 
-    try w.print("        pub fn dropWritable(handle: _abi.{s}) void {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
-    try w.print("            @\"[{s}-drop-writable-{d}]{s}\"(@intFromEnum(handle));\n", .{ verb, o.index, wit_func_name });
+    try w.print("        pub fn dropWritable(_handle: _abi.{s}) void {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
+    try w.print("            @\"[{s}-drop-writable-{d}]{s}\"(@intFromEnum(_handle));\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("        }\n");
     try w.writeAll("    };\n\n");
 }
@@ -3262,33 +3254,25 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     var flat_arena: std.heap.ArenaAllocator = .init(gpa);
     defer flat_arena.deinit();
     const flat = try expandIncludes(flat_arena.allocator(), &pkg, &world);
-    const visible = &flat.visible;
+    var names: Names = .{ .arena = flat_arena.allocator() };
+    try names.assign(&pkg, &flat);
 
-    var resolver: Resolver = .{ .gpa = gpa };
+    var resolver: Resolver = .{ .gpa = gpa, .names = &names };
     defer resolver.deinit();
     // World-scope types live at file scope (no iface prefix).
-    try registerWorldTypes(&resolver, flat.worlds);
+    try registerWorldTypes(&resolver, flat.scope);
     // Interface types are scoped to that interface's struct namespace.
     // The iface_prefix is the Zig-mangled iface name (e.g.
     // `wasi_http_types`). Resolver lookups prefer same-iface matches,
     // and cross-iface references emit a qualified `<iface>.types.<X>`.
-    for (visible.interfaces) |iface| {
-        const ifp = try ifacePrefixAlloc(gpa, pkg, iface.name);
-        defer gpa.free(ifp);
-        for (iface.types) |t| try resolver.addWithPrefix(ifp, t);
-    }
-    for (visible.deps) |dep| {
-        for (dep.interfaces) |iface| {
-            const ifp = try ifacePrefixAlloc(gpa, dep, iface.name);
-            defer gpa.free(ifp);
-            for (iface.types) |t| try resolver.addWithPrefix(ifp, t);
-        }
+    for (names.interfaces.keys(), names.interfaces.values()) |iface, namespace| {
+        for (iface.types) |t| try resolver.addWithPrefix(namespace.name, t);
     }
     for (flat.externs) |item| {
         const e = item.ext;
         if (e.body == .inline_interface) {
-            for (e.body.inline_interface.types) |t| try resolver.addWithPrefix(e.name, t);
-            try registerIfaceUses(&resolver, e.body.inline_interface.uses, e.name, item.pkg.namespace, item.pkg.name, gpa);
+            for (e.body.inline_interface.types) |t| try resolver.addWithPrefix(item.namespace, t);
+            try registerIfaceUses(&resolver, &pkg, item.pkg, e.body.inline_interface.uses, item.namespace);
         }
         // A plain-named import (`import users: store;`) gets its own
         // type namespace under the plain name. Two imports of the same
@@ -3297,33 +3281,18 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         // prefix instead.
         if (e.named and e.kind == .import and e.body == .plain) {
             const lookup = item.iface.?;
-            const ifp = try zigIfaceNameAlloc(gpa, e.name);
-            defer gpa.free(ifp);
-            for (lookup.iface.types) |t| try resolver.addWithPrefix(ifp, t);
-            try registerIfaceUses(&resolver, lookup.iface.uses, ifp, lookup.pkg.namespace, lookup.pkg.name, gpa);
+            for (lookup.iface.types) |t| try resolver.addWithPrefix(item.namespace, t);
+            try registerIfaceUses(&resolver, &pkg, lookup.pkg, lookup.iface.uses, item.namespace);
         }
     }
 
     // Register `use` items so they resolve as same-iface aliases when
     // referenced (e.g. wasi:http/types `use wasi:io/error.{error as io-error}`
     // adds `io-error` as belonging to wasi_http_types).
-    try registerUseAliases(&resolver, visible, gpa);
+    try registerUseAliases(&resolver, &pkg);
 
     for (flat.externs) |item| {
-        const e = item.ext;
-        if (e.kind != .import) continue;
-        switch (e.body) {
-            .plain => {
-                const lookup = item.iface.?;
-                const wasm_iface = try externModuleName(gpa, e, lookup);
-                defer gpa.free(wasm_iface);
-                const prefix = try zigIfaceNameAlloc(gpa, wasm_iface);
-                defer gpa.free(prefix);
-                try resolver.addImport(prefix);
-            },
-            .inline_interface => try resolver.addImport(e.name),
-            else => {},
-        }
+        if (item.ext.kind == .import and item.namespace.len != 0) try resolver.addImport(item.namespace);
     }
     var closure_grew = true;
     while (closure_grew) {
@@ -3336,20 +3305,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     }
 
     for (flat.externs) |item| {
-        const e = item.ext;
-        if (e.kind != .@"export") continue;
-        switch (e.body) {
-            .plain => {
-                const lookup = item.iface.?;
-                const prefix = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
-                defer gpa.free(prefix);
-                const wasm_iface = try externModuleName(gpa, e, lookup);
-                defer gpa.free(wasm_iface);
-                try resolver.addExportedResources(prefix, externLocalName(e, lookup), wasm_iface, e.named, lookup.iface.types);
-            },
-            .inline_interface => |iface| try resolver.addExportedResources(e.name, e.name, e.name, false, iface.types),
-            else => {},
-        }
+        if (item.ext.kind != .@"export" or item.namespace.len == 0) continue;
+        try resolver.addExportedResources(item.namespace, item.local, item.wasm_name, item.ext.named, item.types());
     }
 
     const ver_str = if (pkg.version) |v| v.text else "";
@@ -3368,53 +3325,33 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     // File-scope: only world-scope (no iface prefix) types.
     for (resolver.entries.items) |entry| {
         if (entry.iface_prefix.len != 0) continue;
+        const name = resolver.worldTypeName(entry.td.name);
         if (entry.is_use_alias) {
             try w.writeAll("pub const ");
-            try zigIdent(w, entry.td.name);
+            try zigIdent(w, name);
             try w.writeAll(" = _root.");
             try zigIdent(w, entry.source_iface_prefix);
             try w.writeAll(".types.");
             try zigIdent(w, entry.source_name);
             try w.writeAll(";\n");
-        } else try emitTypeDecl(w, &resolver, entry.td);
+        } else try emitTypeDecl(w, &resolver, name, entry.td);
     }
 
     for (flat.externs) |item| {
-        const e = item.ext;
-        if (e.kind != .@"export") continue;
-        switch (e.body) {
-            .func => |f| try emitFuncAliases(w, &resolver, e.name, f),
-            .inline_interface => |iface| {
-                const saved = resolver.type_scope;
-                resolver.type_scope = e.name;
-                defer resolver.type_scope = saved;
-                resolver.current_export = e.name;
-                defer resolver.current_export = "";
-                for (iface.funcs) |f| {
-                    const prefix = try std.fmt.allocPrint(gpa, "{s}_{s}", .{ e.name, f.name });
-                    defer gpa.free(prefix);
-                    try emitFuncAliases(w, &resolver, prefix, f);
-                }
-            },
-            .plain => {
-                const lookup = item.iface.?;
-                const scope = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
-                defer gpa.free(scope);
-                const saved = resolver.type_scope;
-                resolver.type_scope = scope;
-                defer resolver.type_scope = saved;
-                const wasm_iface = try externModuleName(gpa, e, lookup);
-                defer gpa.free(wasm_iface);
-                resolver.current_export = wasm_iface;
-                defer resolver.current_export = "";
-                const local = externLocalName(e, lookup);
-                for (lookup.iface.funcs) |f| {
-                    const prefix = try std.fmt.allocPrint(gpa, "{s}_{s}", .{ local, f.name });
-                    defer gpa.free(prefix);
-                    try emitFuncAliases(w, &resolver, prefix, f);
-                }
-            },
-            .value => {},
+        if (item.ext.kind != .@"export") continue;
+        if (item.ext.body == .func) {
+            try emitFuncAliases(w, &resolver, item.local, item.ext.body.func);
+            continue;
+        }
+        const saved = resolver.type_scope;
+        resolver.type_scope = item.namespace;
+        defer resolver.type_scope = saved;
+        resolver.current_export = item.wasm_name;
+        defer resolver.current_export = "";
+        for (item.funcs()) |f| {
+            const prefix = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ item.local, f.name });
+            defer gpa.free(prefix);
+            try emitFuncAliases(w, &resolver, prefix, f);
         }
     }
     try w.writeAll("\n");
@@ -3432,21 +3369,11 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         emitted_structs.deinit(gpa);
     }
     for (flat.externs) |item| {
-        const e = item.ext;
-        if (e.kind != .import) continue;
-        switch (e.body) {
-            .plain => {
-                const lookup = item.iface.?;
-                // A plain-named import binds under the plain name.
-                // That name is also its core-import module string.
-                const wasm_iface = try externModuleName(gpa, e, lookup);
-                defer gpa.free(wasm_iface);
-                try emitInterfaceImports(w, &resolver, lookup.iface.*, wasm_iface, lookup.pkg.namespace, lookup.pkg.name);
-                try emitted_structs.append(gpa, try zigIfaceNameAlloc(gpa, wasm_iface));
-            },
-            .inline_interface => |iface| {
-                try emitInlineInterfaceImports(w, &resolver, e.name, iface);
-                try emitted_structs.append(gpa, try gpa.dupe(u8, e.name));
+        if (item.ext.kind != .import) continue;
+        switch (item.ext.body) {
+            .plain, .inline_interface => {
+                try emitInterfaceImports(w, &resolver, item);
+                try emitted_structs.append(gpa, try gpa.dupe(u8, item.namespace));
             },
             .func => world_level_func_imports = true,
             .value => {},
@@ -3457,18 +3384,7 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     // the types as `<prefix>.types.<name>`. Named exports resolve
     // through the canonical prefix, so emit that one.
     for (flat.externs) |item| {
-        const e = item.ext;
-        if (e.kind != .@"export") continue;
-        switch (e.body) {
-            .plain => {
-                const lookup = item.iface.?;
-                const prefix = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
-                defer gpa.free(prefix);
-                try maybeEmitTypesOnly(w, &resolver, &emitted_structs, prefix, lookup.pkg.namespace, lookup.pkg.name);
-            },
-            .inline_interface => try maybeEmitTypesOnly(w, &resolver, &emitted_structs, e.name, item.pkg.namespace, item.pkg.name),
-            else => {},
-        }
+        if (item.ext.kind == .@"export" and item.namespace.len != 0) try maybeEmitTypesOnly(w, &resolver, &emitted_structs, item.namespace);
     }
 
     // The `use` aliases inside the emitted structs point at their
@@ -3482,19 +3398,16 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
             if (entry.source_iface_prefix.len == 0) continue;
             if (entry.iface_prefix.len != 0 and !containsString(emitted_structs.items, entry.iface_prefix)) continue;
             if (containsString(emitted_structs.items, entry.source_iface_prefix)) continue;
-            const owner = (try findInterfaceByPrefix(gpa, visible, entry.source_iface_prefix)) orelse continue;
-            try emitInterfaceTypesOnly(w, &resolver, entry.source_iface_prefix, owner.pkg.namespace, owner.pkg.name);
+            try emitInterfaceTypesOnly(w, &resolver, entry.source_iface_prefix);
             try emitted_structs.append(gpa, try gpa.dupe(u8, entry.source_iface_prefix));
             closed = false;
         }
     }
 
     if (world_level_func_imports) {
-        try w.writeAll(
-            \\/// Functions the host must provide (world-level imports).
-            \\pub const imports = struct {
-            \\
-        );
+        try w.writeAll("/// Functions the host must provide (world-level imports).\npub const ");
+        try zigIdent(w, names.imports);
+        try w.writeAll(" = struct {\n");
         for (flat.externs) |item| {
             const e = item.ext;
             if (e.kind != .import) continue;
@@ -3512,8 +3425,8 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         \\/// Backing arena for `cabi_realloc`.
         \\var _realloc_state: _abi.Realloc = .init(_std.heap.wasm_allocator);
         \\
-        \\export fn cabi_realloc(old_ptr: ?*anyopaque, old_size: usize, alignment: u32, new_size: usize) ?*anyopaque {
-        \\    return _realloc_state.realloc(old_ptr, old_size, alignment, new_size);
+        \\export fn cabi_realloc(_old_ptr: ?*anyopaque, _old_size: usize, _alignment: u32, _new_size: usize) ?*anyopaque {
+        \\    return _realloc_state.realloc(_old_ptr, _old_size, _alignment, _new_size);
         \\}
         \\
         \\
@@ -3523,21 +3436,11 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         const e = item.ext;
         if (e.kind != .@"export") continue;
         switch (e.body) {
-            .func => |f| try emitCabiExport(w, &resolver, e.name, e.name, e.name, f),
-            .inline_interface => |iface| {
-                resolver.current_export = e.name;
+            .func => |f| try emitCabiExport(w, &resolver, e.name, item.local, f),
+            .plain, .inline_interface => {
+                resolver.current_export = item.wasm_name;
                 defer resolver.current_export = "";
-                try emitInlineInterfaceExports(w, &resolver, e.name, e.name, iface);
-            },
-            .plain => {
-                const lookup = item.iface.?;
-                const wasm_iface = try externModuleName(gpa, e, lookup);
-                defer gpa.free(wasm_iface);
-                resolver.current_export = wasm_iface;
-                defer resolver.current_export = "";
-                const scope = try ifacePrefixAlloc(gpa, lookup.pkg.*, lookup.iface.name);
-                defer gpa.free(scope);
-                try emitInterfaceExports(w, &resolver, lookup.iface.*, wasm_iface, externLocalName(e, lookup), scope);
+                try emitInterfaceExports(w, &resolver, item);
             },
             .value => {},
         }
@@ -3547,42 +3450,21 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     return list.toOwnedSlice(gpa);
 }
 
-fn emitInterfaceExports(w: *std.Io.Writer, r: *Resolver, iface: wit.Interface, wasm_iface: []const u8, local_name: []const u8, type_scope: []const u8) Error!void {
+fn emitInterfaceExports(w: *std.Io.Writer, r: *Resolver, item: WorldExtern) Error!void {
     // Resolve in the WIT interface while emitting fully qualified
     // references from the file-scope Zig export thunks.
     const saved_scope = r.type_scope;
-    r.type_scope = type_scope;
+    r.type_scope = item.namespace;
     defer r.type_scope = saved_scope;
-    for (iface.funcs) |f| {
-        const prefixed = try std.fmt.allocPrint(r.gpa, "{s}#{s}", .{ wasm_iface, f.name });
+    for (item.funcs()) |f| {
+        const prefixed = try std.fmt.allocPrint(r.gpa, "{s}#{s}", .{ item.wasm_name, f.name });
         defer r.gpa.free(prefixed);
-        const dispatch = try std.fmt.allocPrint(r.gpa, "{s}.{s}", .{ local_name, f.name });
+        const dispatch = try std.fmt.allocPrint(r.gpa, "{s}.{s}", .{ item.local, f.name });
         defer r.gpa.free(dispatch);
-        const alias = try std.fmt.allocPrint(r.gpa, "{s}_{s}", .{ local_name, f.name });
-        defer r.gpa.free(alias);
-        try emitCabiExport(w, r, prefixed, dispatch, alias, f);
+        try emitCabiExport(w, r, prefixed, dispatch, f);
     }
-    for (iface.types) |t| {
-        if (t.body == .resource) try emitResourceExports(w, r, local_name, wasm_iface, t.name, t.body.resource);
-    }
-}
-
-fn emitInlineInterfaceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const u8, wasm_iface: []const u8, iface: wit.InlineInterface) Error!void {
-    // Same file-scope rule as emitInterfaceExports: fully qualify.
-    const saved_scope = r.type_scope;
-    r.type_scope = iface_zig_name;
-    defer r.type_scope = saved_scope;
-    for (iface.funcs) |f| {
-        const prefixed = try std.fmt.allocPrint(r.gpa, "{s}#{s}", .{ wasm_iface, f.name });
-        defer r.gpa.free(prefixed);
-        const dispatch = try std.fmt.allocPrint(r.gpa, "{s}.{s}", .{ iface_zig_name, f.name });
-        defer r.gpa.free(dispatch);
-        const alias = try std.fmt.allocPrint(r.gpa, "{s}_{s}", .{ iface_zig_name, f.name });
-        defer r.gpa.free(alias);
-        try emitCabiExport(w, r, prefixed, dispatch, alias, f);
-    }
-    for (iface.types) |t| {
-        if (t.body == .resource) try emitResourceExports(w, r, iface_zig_name, wasm_iface, t.name, t.body.resource);
+    for (item.types()) |t| {
+        if (t.body == .resource) try emitResourceExports(w, r, item.local, item.wasm_name, t.name, t.body.resource);
     }
 }
 
@@ -3606,7 +3488,7 @@ fn emitIfaceTypesBlock(w: *std.Io.Writer, r: *Resolver, this_prefix: []const u8)
     for (r.entries.items) |entry| {
         if (entry.is_use_alias) continue;
         if (std.mem.eql(u8, entry.iface_prefix, this_prefix)) {
-            try emitTypeDecl(w, r, entry.td);
+            try emitTypeDecl(w, r, entry.td.name, entry.td);
         }
     }
     try w.writeAll("    };\n");
@@ -3621,28 +3503,10 @@ fn containsString(list: []const []const u8, s: []const u8) bool {
     return false;
 }
 
-/// Find the interface whose canonical Zig prefix is `prefix`, looking
-/// through the package and its deps.
-fn findInterfaceByPrefix(gpa: Allocator, pkg: *const wit.Package, prefix: []const u8) Allocator.Error!?InterfaceLookup {
-    for (pkg.interfaces) |*i| {
-        const p = try ifacePrefixAlloc(gpa, pkg.*, i.name);
-        defer gpa.free(p);
-        if (std.mem.eql(u8, p, prefix)) return .{ .pkg = pkg, .iface = i };
-    }
-    for (pkg.deps) |*d| {
-        for (d.interfaces) |*i| {
-            const p = try ifacePrefixAlloc(gpa, d.*, i.name);
-            defer gpa.free(p);
-            if (std.mem.eql(u8, p, prefix)) return .{ .pkg = d, .iface = i };
-        }
-    }
-    return null;
-}
-
 /// Emit a types-only struct for an exported interface, unless one
 /// already exists under `prefix` or the interface has no types.
 /// Appends the prefix to `emitted` when it writes something.
-fn maybeEmitTypesOnly(w: *std.Io.Writer, r: *Resolver, emitted: *std.ArrayList([]u8), prefix: []const u8, pkg_ns: []const u8, pkg_name: []const u8) Error!void {
+fn maybeEmitTypesOnly(w: *std.Io.Writer, r: *Resolver, emitted: *std.ArrayList([]u8), prefix: []const u8) Error!void {
     if (containsString(emitted.items, prefix)) return;
     var has_types = false;
     for (r.entries.items) |entry| {
@@ -3652,17 +3516,18 @@ fn maybeEmitTypesOnly(w: *std.Io.Writer, r: *Resolver, emitted: *std.ArrayList([
         }
     }
     if (!has_types) return;
-    try emitInterfaceTypesOnly(w, r, prefix, pkg_ns, pkg_name);
+    try emitInterfaceTypesOnly(w, r, prefix);
     try emitted.append(r.gpa, try r.gpa.dupe(u8, prefix));
 }
 
 /// Exported types and handle helpers need a namespace even without import wrappers.
-fn emitInterfaceTypesOnly(w: *std.Io.Writer, r: *Resolver, this_prefix: []const u8, pkg_ns: []const u8, pkg_name: []const u8) Error!void {
+fn emitInterfaceTypesOnly(w: *std.Io.Writer, r: *Resolver, this_prefix: []const u8) Error!void {
     try w.writeAll("pub const ");
     try zigIdent(w, this_prefix);
     try w.writeAll(" = struct {\n");
-    const scope = r.enterIface(this_prefix, pkg_ns, pkg_name);
-    defer scope.deinit();
+    const saved_scope = r.type_scope;
+    r.type_scope = this_prefix;
+    defer r.type_scope = saved_scope;
     try emitIfaceTypesBlock(w, r, this_prefix);
     try emitExportedResourceHelpers(w, r, this_prefix);
     try w.writeAll("};\n\n");
@@ -3698,19 +3563,19 @@ fn emitResourceHelpers(w: *std.Io.Writer, er: ExportedResource) Error!void {
         \\            const _drop = @extern(*const fn (i32) callconv(.c) void, .{{ .name = "[resource-drop]{0s}", .library_name = "[export]{1s}" }});
         \\
     , .{ er.name, er.wasm_iface });
-    try w.writeAll("            /// Create an owned handle for `state`.\n");
+    try w.writeAll("            /// Create an owned handle for a state.\n");
     try w.writeAll("            /// Each handle runs `destructor` when dropped; never wrap the same state twice.\n");
-    try w.writeAll("            pub fn new(state: *State) ");
+    try w.writeAll("            pub fn new(_state: *State) ");
     try emitIfaceTypePath(w, er.name);
-    try w.writeAll(" {\n                return @enumFromInt(@as(u32, @bitCast(_new.*(@bitCast(@as(u32, @intCast(@intFromPtr(state))))))));\n            }\n");
+    try w.writeAll(" {\n                return @enumFromInt(@as(u32, @bitCast(_new.*(@bitCast(@as(u32, @intCast(@intFromPtr(_state))))))));\n            }\n");
     try w.writeAll("            /// The state behind an owned handle.\n");
-    try w.writeAll("            pub fn rep(self: ");
+    try w.writeAll("            pub fn rep(_self: ");
     try emitIfaceTypePath(w, er.name);
-    try w.writeAll(") *State {\n                return @ptrFromInt(@as(usize, @as(u32, @bitCast(_rep.*(@bitCast(@intFromEnum(self)))))));\n            }\n");
+    try w.writeAll(") *State {\n                return @ptrFromInt(@as(usize, @as(u32, @bitCast(_rep.*(@bitCast(@intFromEnum(_self)))))));\n            }\n");
     try w.writeAll("            /// Drop an owned handle, which runs `destructor` on its state.\n");
-    try w.writeAll("            pub fn drop(self: ");
+    try w.writeAll("            pub fn drop(_self: ");
     try emitIfaceTypePath(w, er.name);
-    try w.writeAll(") void {\n                _drop.*(@bitCast(@intFromEnum(self)));\n            }\n");
+    try w.writeAll(") void {\n                _drop.*(@bitCast(@intFromEnum(_self)));\n            }\n");
     try w.writeAll("        };\n");
 }
 
@@ -3719,216 +3584,62 @@ fn emitIfaceTypePath(w: *std.Io.Writer, name: []const u8) Error!void {
     try zigIdent(w, name);
 }
 
-fn emitInterfaceImports(w: *std.Io.Writer, r: *Resolver, iface: wit.Interface, wasm_iface: []const u8, pkg_ns: []const u8, pkg_name: []const u8) Error!void {
-    var prefix_buf: std.Io.Writer.Allocating = .init(r.gpa);
-    defer prefix_buf.deinit();
-    emitZigIfaceName(&prefix_buf.writer, wasm_iface) catch unreachable;
-    const this_prefix = prefix_buf.writer.buffered();
-
-    try emitDocs(w, iface.docs, "");
+fn emitInterfaceImports(w: *std.Io.Writer, r: *Resolver, item: WorldExtern) Error!void {
+    if (item.iface) |lookup| try emitDocs(w, lookup.iface.docs, "");
     try w.writeAll("pub const ");
-    try zigIdent(w, this_prefix);
+    try zigIdent(w, item.namespace);
     try w.writeAll(" = struct {\n");
-    const scope = r.enterIface(this_prefix, pkg_ns, pkg_name);
-    defer scope.deinit();
+    const saved_scope = r.type_scope;
+    r.type_scope = item.namespace;
+    defer r.type_scope = saved_scope;
 
-    try emitIfaceTypesBlock(w, r, this_prefix);
+    try emitIfaceTypesBlock(w, r, item.namespace);
 
     // Resources live inside `resources.<name>` to avoid ambiguity with
     // same-named types. `<iface>.types.<name>` is the type, and
     // `<iface>.resources.<name>` is the methods namespace.
     var any_res = false;
-    for (iface.types) |t| {
+    for (item.types()) |t| {
         if (t.body == .resource) {
             if (!any_res) {
                 try w.writeAll("    pub const resources = struct {\n");
                 any_res = true;
             }
-            try emitResourceImports(w, r, wasm_iface, t.name, t.body.resource);
+            try emitResourceImports(w, r, item.wasm_name, t.name, t.body.resource);
         }
     }
     if (any_res) try w.writeAll("    };\n");
-    for (iface.funcs) |f| {
-        const zig_name = try memberNameAlloc(r.gpa, f.name, iface_reserved_names);
-        defer r.gpa.free(zig_name);
-        try emitImportDecl(w, r, f.name, zig_name, f, .{ .import_module = wasm_iface });
+    for (item.funcs()) |f| {
+        const member = try memberNameAlloc(r.gpa, f.name, iface_reserved_names);
+        defer r.gpa.free(member);
+        try emitImportDecl(w, r, f.name, member, f, .{ .import_module = item.wasm_name });
     }
     try w.writeAll("};\n\n");
 }
 
-/// Record each interface's `use` items as alias stubs under the using
-/// interface's prefix. resolveEntry follows a stub to the interface
-/// that defines the type, so every reference is qualified through its
-/// owner. emitUseAliases writes the `pub const` declarations, not this.
-fn registerUseAliases(resolver: *Resolver, pkg: *const wit.Package, gpa: Allocator) Error!void {
-    for (pkg.interfaces) |iface| {
-        const ifp = try ifacePrefixAlloc(gpa, pkg.*, iface.name);
-        defer gpa.free(ifp);
-        try registerIfaceUses(resolver, iface.uses, ifp, pkg.namespace, pkg.name, gpa);
-    }
-    for (pkg.deps) |dep| {
-        for (dep.interfaces) |iface| {
-            const ifp = try ifacePrefixAlloc(gpa, dep, iface.name);
-            defer gpa.free(ifp);
-            try registerIfaceUses(resolver, iface.uses, ifp, dep.namespace, dep.name, gpa);
-        }
+/// Register the `use` items of every interface the world uses.
+fn registerUseAliases(resolver: *Resolver, root: *const wit.Package) Error!void {
+    for (resolver.names.interfaces.keys(), resolver.names.interfaces.values()) |iface, namespace| {
+        try registerIfaceUses(resolver, root, namespace.pkg, iface.uses, namespace.name);
     }
 }
 
-/// Register the types and `use` items of the world and of every world
-/// it includes, because the functions those worlds contribute refer to them.
-fn registerWorldTypes(resolver: *Resolver, worlds: []const WorldLookup) Error!void {
-    for (worlds) |found| {
-        for (found.world.types) |td| try resolver.add(td);
-        try registerIfaceUses(resolver, found.world.uses, "", found.pkg.namespace, found.pkg.name, resolver.gpa);
-    }
+/// Register the world's own types and `use` items, including the ones that come from included worlds.
+fn registerWorldTypes(resolver: *Resolver, scope: []const WorldScopeItem) Error!void {
+    for (scope) |item| switch (item) {
+        .type => |td| try resolver.add(td),
+        .use => |u| try resolver.addUseAlias("", u.local, resolver.names.iface(u.source.iface), u.name),
+    };
 }
 
-fn registerIfaceUses(resolver: *Resolver, uses: []const wit.Use, ifp: []const u8, pkg_ns: []const u8, pkg_name: []const u8, gpa: Allocator) Error!void {
+/// `ctx` is the package the `use` statements come from, which is where bare names and aliases get looked up.
+fn registerIfaceUses(resolver: *Resolver, root: *const wit.Package, ctx: *const wit.Package, uses: []const wit.Use, ifp: []const u8) Error!void {
     for (uses) |u| {
         const items = u.items orelse continue;
-        const iface_in_path = u.path.interface orelse continue;
-        const ns = if (u.path.namespace.len != 0) u.path.namespace else pkg_ns;
-        const pn = if (u.path.name.len != 0) u.path.name else pkg_name;
-        if (ns.len == 0 or pn.len == 0) continue;
-        var prefix_buf: std.Io.Writer.Allocating = .init(gpa);
-        defer prefix_buf.deinit();
-        const full = try std.fmt.allocPrint(gpa, "{s}:{s}/{s}", .{ ns, pn, iface_in_path });
-        defer gpa.free(full);
-        emitZigIfaceName(&prefix_buf.writer, full) catch return error.OutOfMemory;
-        const src_prefix_owned = try resolver.internPrefix(prefix_buf.writer.buffered());
-        for (items) |it| {
-            const local_name = it.alias orelse it.name;
-            const ifp_interned = try resolver.internPrefix(ifp);
-            const src_name_owned = try resolver.internPrefix(it.name);
-            const local_owned = try resolver.internPrefix(local_name);
-            // Skip if already present (avoid duplicates).
-            var dup = false;
-            for (resolver.entries.items) |e| {
-                if (std.mem.eql(u8, e.iface_prefix, ifp_interned) and std.mem.eql(u8, e.td.name, local_owned)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) continue;
-            try resolver.entries.append(resolver.gpa, .{
-                .iface_prefix = ifp_interned,
-                .td = .{ .name = local_owned, .body = .{ .alias = .{ .kind = .{ .named = "" } } } },
-                .is_use_alias = true,
-                .source_iface_prefix = src_prefix_owned,
-                .source_name = src_name_owned,
-            });
-        }
+        const source = findInterface(root, ctx, u.path) orelse continue;
+        const namespace = resolver.names.interfaces.get(source.iface) orelse continue;
+        for (items) |it| try resolver.addUseAlias(ifp, it.alias orelse it.name, namespace.name, it.name);
     }
-}
-
-/// Emit Zig aliases for each `use` clause:
-/// `pub const local = <other_iface>.types.<original>;`
-fn emitUseAliases(w: *std.Io.Writer, r: *Resolver, uses: []const wit.Use) Error!void {
-    for (uses) |u| {
-        const items = u.items orelse continue;
-        const iface_in_path = u.path.interface orelse continue;
-        // Sibling form (`use other.{X};`) gets the current package's
-        // namespace+name; cross-package form has them in the path.
-        const ns = if (u.path.namespace.len != 0) u.path.namespace else r.current_pkg_namespace;
-        const pkgn = if (u.path.name.len != 0) u.path.name else r.current_pkg_name;
-        if (ns.len == 0 or pkgn.len == 0) continue;
-
-        var prefix_buf: std.Io.Writer.Allocating = .init(r.gpa);
-        defer prefix_buf.deinit();
-        const full = try std.fmt.allocPrint(r.gpa, "{s}:{s}/{s}", .{ ns, pkgn, iface_in_path });
-        defer r.gpa.free(full);
-        emitZigIfaceName(&prefix_buf.writer, full) catch return error.OutOfMemory;
-        const src_prefix = prefix_buf.writer.buffered();
-        for (items) |it| {
-            const local_name = it.alias orelse it.name;
-            try w.writeAll("        pub const ");
-            try zigIdent(w, local_name);
-            try w.writeAll(" = _root.");
-            try zigIdent(w, src_prefix);
-            try w.writeAll(".types.");
-            try zigIdent(w, it.name);
-            try w.writeAll(";\n");
-        }
-    }
-}
-
-/// Convert `wasi:http/types@0.2.6` into a unique Zig identifier
-/// `wasi_http_types`. Drops the package namespace/name/version when the
-/// interface name itself is unique enough; for the wasi packages we
-/// need the package qualifier to avoid `wasi:filesystem/types` and
-/// `wasi:http/types` colliding under `pub const types`.
-fn emitZigIfaceName(w: *std.Io.Writer, wasm_iface: []const u8) Error!void {
-    var i: usize = 0;
-    while (i < wasm_iface.len) : (i += 1) {
-        const c = wasm_iface[i];
-        if (c == '@') break;
-        if (c == ':' or c == '/' or c == '-') {
-            try w.writeByte('_');
-        } else {
-            try w.writeByte(c);
-        }
-    }
-}
-
-fn zigIfaceNameAlloc(gpa: Allocator, wasm_iface: []const u8) Allocator.Error![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    errdefer aw.deinit();
-    emitZigIfaceName(&aw.writer, wasm_iface) catch |e| switch (e) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        else => unreachable,
-    };
-    return aw.toOwnedSlice();
-}
-
-/// Allocate the Zig identifier for an interface in a given package:
-/// `<ns>_<pkg>_<iface>` with kebab→snake. Used as the key for the
-/// resolver's iface_prefix tracking and as the top-level struct name
-/// `pub const <ifacePrefix> = struct { ... };`.
-fn ifacePrefixAlloc(gpa: Allocator, pkg: wit.Package, iface_name: []const u8) Allocator.Error![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    const full = std.fmt.allocPrint(gpa, "{s}:{s}/{s}", .{ pkg.namespace, pkg.name, iface_name }) catch return error.OutOfMemory;
-    defer gpa.free(full);
-    emitZigIfaceName(w, full) catch |e| switch (e) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        else => unreachable,
-    };
-    var list = aw.toArrayList();
-    return list.toOwnedSlice(gpa);
-}
-
-fn emitInlineInterfaceImports(w: *std.Io.Writer, r: *Resolver, name: []const u8, iface: wit.InlineInterface) Error!void {
-    try w.writeAll("pub const ");
-    try zigIdent(w, name);
-    try w.writeAll(" = struct {\n");
-    const saved_scope = r.type_scope;
-    r.type_scope = name;
-    defer r.type_scope = saved_scope;
-
-    try emitIfaceTypesBlock(w, r, name);
-
-    // Wrap resources in a `resources` sub-struct, as a plain interface
-    // does. It keeps a resource name from shadowing a same-named type
-    // in `<iface>.types`.
-    var any_res = false;
-    for (iface.types) |t| {
-        if (t.body == .resource) {
-            if (!any_res) {
-                try w.writeAll("    pub const resources = struct {\n");
-                any_res = true;
-            }
-            try emitResourceImports(w, r, name, t.name, t.body.resource);
-        }
-    }
-    if (any_res) try w.writeAll("    };\n");
-    for (iface.funcs) |f| {
-        const zig_name = try memberNameAlloc(r.gpa, f.name, iface_reserved_names);
-        defer r.gpa.free(zig_name);
-        try emitImportDecl(w, r, f.name, zig_name, f, .{ .import_module = name });
-    }
-    try w.writeAll("};\n\n");
 }
 
 fn emitResourceImports(w: *std.Io.Writer, r: *Resolver, wasm_iface: []const u8, res_name: []const u8, members: []const wit.ResourceMember) Error!void {
@@ -3945,9 +3656,9 @@ fn emitResourceImports(w: *std.Io.Writer, r: *Resolver, wasm_iface: []const u8, 
         try w.writeAll("        const _drop = @extern(*const fn (i32) callconv(.c) void, .{");
         try w.print(" .name = \"{s}\", .library_name = \"{s}\" ", .{ drop_name, wasm_iface });
         try w.writeAll("});\n");
-        try w.writeAll("        pub fn drop(self: ");
+        try w.writeAll("        pub fn drop(_self: ");
         try emitIfaceTypePath(w, res_name);
-        try w.writeAll(") void { _drop.*(@bitCast(@intFromEnum(self))); }\n");
+        try w.writeAll(") void { _drop.*(@bitCast(@intFromEnum(_self))); }\n");
     }
 
     const has_constructor = for (members) |m| {
@@ -3974,7 +3685,9 @@ fn emitResourceImports(w: *std.Io.Writer, r: *Resolver, wasm_iface: []const u8, 
 
         // WIT names keep intrinsic namespaces distinct from renamed methods.
         const ns_base = if (m.kind == .constructor) "constructor" else m.func.name;
-        try emitFuncStreamFutureIntrinsics(w, r, wasm_iface, wasm_member_name, ns_base, m.func);
+        const namespace = try intrinsicsNameAlloc(r.gpa, ns_base);
+        defer r.gpa.free(namespace);
+        try emitFuncStreamFutureIntrinsics(w, r, wasm_iface, wasm_member_name, namespace, m.func);
     }
     try w.writeAll("    };\n");
 }
@@ -4009,7 +3722,7 @@ fn emitResourceMemberImport(
     const indirect_results = flat_results.items.len > 1;
     const indirect_params = flat_params.items.len > 16;
 
-    try w.writeAll("            const _");
+    try w.writeAll("            const _import_");
     try zigIdentPart(w, zig_fn_name);
     try w.writeAll(" = @extern(*const fn (");
     if (indirect_params) {
@@ -4037,7 +3750,7 @@ fn emitResourceMemberImport(
     try zigIdent(w, zig_fn_name);
     try w.writeAll("(");
     if (m.kind == .method) {
-        try w.writeAll("self: ");
+        try w.writeAll("_self: ");
         try emitIfaceTypePath(w, res_name);
         if (f.params.len != 0) try w.writeAll(", ");
     }
@@ -4068,7 +3781,7 @@ fn emitResourceMemberImport(
         try w.writeAll("                const _args_base: usize = @intFromPtr(&_argsarea);\n");
         var offset: u32 = 0;
         if (m.kind == .method) {
-            try w.writeAll("                @as(*i32, @ptrFromInt(_args_base + 0)).* = @bitCast(@intFromEnum(self));\n");
+            try w.writeAll("                @as(*i32, @ptrFromInt(_args_base + 0)).* = @bitCast(@intFromEnum(_self));\n");
             offset = 4;
         }
         for (f.params) |p| {
@@ -4083,7 +3796,7 @@ fn emitResourceMemberImport(
         arg_idx = 1;
     } else {
         if (m.kind == .method) {
-            try w.writeAll("                const _p0: i32 = @bitCast(@intFromEnum(self));\n");
+            try w.writeAll("                const _p0: i32 = @bitCast(@intFromEnum(_self));\n");
             arg_idx = 1;
         }
         for (f.params) |p| {
@@ -4101,9 +3814,9 @@ fn emitResourceMemberImport(
     if (m.kind == .constructor) {
         try w.writeAll("const _r = ");
     } else if (!indirect_results and flat_results.items.len == 1) {
-        try w.writeAll("const p0 = ");
+        try w.writeAll("const _f0 = ");
     }
-    try w.writeAll("_");
+    try w.writeAll("_import_");
     try zigIdentPart(w, zig_fn_name);
     try w.writeAll(".*(");
     var k: usize = 0;
@@ -4146,20 +3859,6 @@ const InterfaceLookup = struct {
     pkg: *const wit.Package,
     iface: *const wit.Interface,
 };
-
-/// Wasm-level instance name a plain extern binds under: the plain
-/// name for the named form, the full interface id otherwise. Caller
-/// frees.
-fn externModuleName(gpa: Allocator, e: wit.Extern, lookup: InterfaceLookup) Allocator.Error![]u8 {
-    if (e.named) return gpa.dupe(u8, e.name);
-    return fullInterfaceName(gpa, lookup.pkg.*, lookup.iface.name);
-}
-
-/// Zig-facing name of a plain extern: the binding name for the named
-/// form, the interface's own name otherwise.
-fn externLocalName(e: wit.Extern, lookup: InterfaceLookup) []const u8 {
-    return if (e.named) e.name else lookup.iface.name;
-}
 
 /// The package a path refers to when it appears inside `ctx`.
 /// A bare path names a sibling in `ctx`.
@@ -4223,44 +3922,83 @@ const WorldExtern = struct {
     pkg: *const wit.Package,
     /// Interface a plain extern refers to.
     iface: ?InterfaceLookup,
+    /// Struct that holds the extern's types, and an import's functions.
+    namespace: []const u8 = "",
+    /// Where the user implements an export in `wit_exports`.
+    local: []const u8 = "",
+    /// Name of the interface instance in the component.
+    wasm_name: []const u8 = "",
+
+    fn funcs(item: WorldExtern) []const wit.Func {
+        return switch (item.ext.body) {
+            .plain => item.iface.?.iface.funcs,
+            .inline_interface => |iface| iface.funcs,
+            .func, .value => &.{},
+        };
+    }
+
+    fn types(item: WorldExtern) []const wit.TypeDef {
+        return switch (item.ext.body) {
+            .plain => item.iface.?.iface.types,
+            .inline_interface => |iface| iface.types,
+            .func, .value => &.{},
+        };
+    }
+};
+
+/// A type or `use` item declared at the world level.
+const WorldScopeItem = union(enum) {
+    type: wit.TypeDef,
+    use: struct {
+        /// Name in the world, after `as` and include renames.
+        local: []const u8,
+        /// Name in the interface it comes from.
+        name: []const u8,
+        source: InterfaceLookup,
+    },
+
+    fn name(item: WorldScopeItem) []const u8 {
+        return switch (item) {
+            .type => |td| td.name,
+            .use => |u| u.local,
+        };
+    }
+};
+
+const WorldMembers = struct {
+    externs: []WorldExtern,
+    /// A world's own items come first, then those of the worlds it includes.
+    scope: []const WorldScopeItem,
 };
 
 const FlatWorld = struct {
-    externs: []const WorldExtern,
-    /// The world itself followed by every world it includes, each listed once.
-    worlds: []const WorldLookup,
-    /// The root package as the bindings should see it.
-    /// Other versions of the packages the world uses are left out, because
-    /// generated names don't carry versions and their types would shadow the right ones.
-    visible: wit.Package,
+    externs: []WorldExtern,
+    scope: []const WorldScopeItem,
+    /// Every interface the world depends on, directly or through `use`.
+    used: []const InterfaceLookup,
 };
 
 /// Expand `include` clauses recursively, applying rename clauses to the included members.
 fn expandIncludes(arena: Allocator, root: *const wit.Package, world: *const wit.World) Error!FlatWorld {
     var expander: IncludeExpander = .{ .arena = arena, .root = root };
-    const externs = try expander.expand(root, world);
+    const members = try expander.expand(root, world);
 
     var used: UsedInterfaces = .{ .arena = arena, .root = root };
-    for (externs) |item| switch (item.ext.body) {
+    for (members.externs) |item| switch (item.ext.body) {
         .plain => try used.add(item.iface.?),
         .inline_interface => |iface| try used.addUses(item.pkg, iface.uses),
         else => {},
     };
-    for (expander.worlds.items) |found| try used.addUses(found.pkg, found.world.uses);
+    for (members.scope) |item| switch (item) {
+        .use => |u| try used.add(u.source),
+        .type => {},
+    };
     var i: usize = 0;
     while (i < used.list.items.len) : (i += 1) {
         const lookup = used.list.items[i];
         try used.addUses(lookup.pkg, lookup.iface.uses);
     }
-
-    var visible = root.*;
-    if (used.shadows(root)) visible.interfaces = &.{};
-    var deps: std.ArrayList(wit.Package) = .empty;
-    for (root.deps) |*dep| {
-        if (!used.shadows(dep)) try deps.append(arena, dep.*);
-    }
-    visible.deps = deps.items;
-    return .{ .externs = externs, .worlds = expander.worlds.items, .visible = visible };
+    return .{ .externs = members.externs, .scope = members.scope, .used = used.list.items };
 }
 
 /// Interfaces a world depends on, through its externs and `use` statements.
@@ -4286,14 +4024,6 @@ const UsedInterfaces = struct {
             try self.add(findInterface(self.root, pkg, u.path) orelse return Error.UnknownInterface);
         }
     }
-
-    /// Whether the world uses another version of `pkg`.
-    fn shadows(self: *const UsedInterfaces, pkg: *const wit.Package) bool {
-        for (self.list.items) |lookup| {
-            if (lookup.pkg != pkg and samePackageName(lookup.pkg, pkg)) return true;
-        }
-        return false;
-    }
 };
 
 fn samePackageName(a: *const wit.Package, b: *const wit.Package) bool {
@@ -4305,60 +4035,333 @@ const IncludeExpander = struct {
     root: *const wit.Package,
     /// Members of each world already expanded, before the includer's renames.
     /// Null while the world is still being expanded.
-    expanded: std.AutoHashMapUnmanaged(*const wit.World, ?[]const WorldExtern) = .empty,
-    worlds: std.ArrayList(WorldLookup) = .empty,
+    expanded: std.AutoHashMapUnmanaged(*const wit.World, ?WorldMembers) = .empty,
 
-    fn expand(self: *IncludeExpander, pkg: *const wit.Package, world: *const wit.World) Error![]const WorldExtern {
+    fn expand(self: *IncludeExpander, pkg: *const wit.Package, world: *const wit.World) Error!WorldMembers {
         const slot = try self.expanded.getOrPut(self.arena, world);
         if (slot.found_existing) return slot.value_ptr.* orelse Error.IncludeCycle;
         slot.value_ptr.* = null;
-        try self.worlds.append(self.arena, .{ .pkg = pkg, .world = world });
 
-        var members: std.ArrayList(WorldExtern) = .empty;
+        var externs: std.ArrayList(WorldExtern) = .empty;
+        var scope: std.ArrayList(WorldScopeItem) = .empty;
+        for (world.types) |td| try scope.append(self.arena, .{ .type = td });
+        for (world.uses) |u| {
+            const items = u.items orelse continue;
+            if (items.len == 0) continue;
+            const source = findInterface(self.root, pkg, u.path) orelse return Error.UnknownInterface;
+            for (items) |item| try scope.append(self.arena, .{ .use = .{
+                .local = item.alias orelse item.name,
+                .name = item.name,
+                .source = source,
+            } });
+        }
         for (world.externs) |ext| {
             const iface: ?InterfaceLookup = switch (ext.body) {
                 .plain => |path| findInterface(self.root, pkg, path) orelse return Error.UnknownInterface,
                 else => null,
             };
-            try members.append(self.arena, .{ .ext = ext, .pkg = pkg, .iface = iface });
+            try externs.append(self.arena, .{ .ext = ext, .pkg = pkg, .iface = iface });
         }
         for (world.includes) |inc| {
             const found = findWorld(self.root, pkg, inc.path) orelse return Error.UnknownWorld;
-            for (try self.expand(found.pkg, found.world)) |member| {
-                var renamed = member;
-                for (inc.renames) |rename| {
-                    if (std.mem.eql(u8, rename.from, member.ext.name)) {
-                        renamed.ext.name = rename.to;
-                        break;
-                    }
-                }
-                try members.append(self.arena, renamed);
-            }
+            const included = try self.expand(found.pkg, found.world);
+            const renames: Renames = .{ .arena = self.arena, .list = inc.renames };
+            for (included.externs) |member| try externs.append(self.arena, try renames.externOf(member));
+            for (included.scope) |item| try scope.append(self.arena, try renames.scopeItem(item));
         }
-        const merged = try self.merge(members.items);
+        const merged = try self.merge(externs.items, scope.items);
         try self.expanded.put(self.arena, world, merged);
         return merged;
     }
 
-    /// Keep one copy of an interface reached through several includes, as wasm-tools does.
-    /// Any other name reached twice is a conflict, which wasm-tools rejects as well.
-    /// Merging at every level keeps repeated includes from piling up copies.
-    fn merge(self: *IncludeExpander, members: []WorldExtern) Error![]const WorldExtern {
+    /// An interface reached through several includes is kept once, like wasm-tools does.
+    /// Any other name that shows up twice is an error, as it is in wasm-tools.
+    /// World-level types and `use` items count as imports here.
+    /// Doing this at every level keeps repeated includes from piling up copies.
+    fn merge(self: *IncludeExpander, externs: []WorldExtern, scope: []const WorldScopeItem) Error!WorldMembers {
         var unnamed: std.AutoHashMapUnmanaged(struct { wit.ExternKind, *const wit.Interface }, void) = .empty;
         var names: std.EnumArray(wit.ExternKind, std.StringHashMapUnmanaged(void)) = .initFill(.empty);
+        for (scope) |item| {
+            if ((try names.getPtr(.import).getOrPut(self.arena, item.name())).found_existing) return Error.DuplicateName;
+        }
         var count: usize = 0;
-        for (members) |item| {
+        for (externs) |item| {
             if (item.ext.body == .plain and !item.ext.named) {
                 if ((try unnamed.getOrPut(self.arena, .{ item.ext.kind, item.iface.?.iface })).found_existing) continue;
             } else if ((try names.getPtr(item.ext.kind).getOrPut(self.arena, item.ext.name)).found_existing) {
                 return Error.DuplicateName;
             }
-            members[count] = item;
+            externs[count] = item;
             count += 1;
         }
-        return members[0..count];
+        return .{ .externs = externs[0..count], .scope = scope };
     }
 };
+
+/// The `with { a as b }` part of an include.
+/// It renames functions, interfaces and world-level types, and updates the type references that point to them.
+const Renames = struct {
+    arena: Allocator,
+    list: []const wit.Include.Rename,
+
+    fn apply(self: Renames, name: []const u8) []const u8 {
+        for (self.list) |rename| {
+            if (std.mem.eql(u8, rename.from, name)) return rename.to;
+        }
+        return name;
+    }
+
+    fn externOf(self: Renames, member: WorldExtern) Allocator.Error!WorldExtern {
+        if (self.list.len == 0) return member;
+        var renamed = member;
+        renamed.ext.name = self.apply(member.ext.name);
+        switch (member.ext.body) {
+            .func => |f| renamed.ext.body = .{ .func = try self.func(f) },
+            .value => |ty| renamed.ext.body = .{ .value = try self.typeRef(ty) },
+            .plain, .inline_interface => {},
+        }
+        return renamed;
+    }
+
+    fn scopeItem(self: Renames, item: WorldScopeItem) Allocator.Error!WorldScopeItem {
+        if (self.list.len == 0) return item;
+        switch (item) {
+            .type => |td| {
+                var renamed = td;
+                renamed.name = self.apply(td.name);
+                renamed.body = switch (td.body) {
+                    .record => |fields| .{ .record = blk: {
+                        const out = try self.arena.dupe(wit.Field, fields);
+                        for (out) |*field| field.ty = try self.typeRef(field.ty);
+                        break :blk out;
+                    } },
+                    .variant => |cases| .{ .variant = blk: {
+                        const out = try self.arena.dupe(wit.Case, cases);
+                        for (out) |*case| {
+                            if (case.ty) |ty| case.ty = try self.typeRef(ty);
+                        }
+                        break :blk out;
+                    } },
+                    .alias => |ty| .{ .alias = try self.typeRef(ty) },
+                    .resource => |members| .{ .resource = blk: {
+                        const out = try self.arena.dupe(wit.ResourceMember, members);
+                        for (out) |*member| member.func = try self.func(member.func);
+                        break :blk out;
+                    } },
+                    .@"enum", .flags => td.body,
+                };
+                return .{ .type = renamed };
+            },
+            .use => |u| {
+                var renamed = u;
+                renamed.local = self.apply(u.local);
+                return .{ .use = renamed };
+            },
+        }
+    }
+
+    fn func(self: Renames, f: wit.Func) Allocator.Error!wit.Func {
+        var renamed = f;
+        const params = try self.arena.dupe(wit.Param, f.params);
+        for (params) |*p| p.ty = try self.typeRef(p.ty);
+        const results = try self.arena.dupe(wit.Param, f.results);
+        for (results) |*p| p.ty = try self.typeRef(p.ty);
+        renamed.params = params;
+        renamed.results = results;
+        return renamed;
+    }
+
+    fn typeRef(self: Renames, ty: wit.TypeRef) Allocator.Error!wit.TypeRef {
+        return .{ .kind = switch (ty.kind) {
+            .list => |elem| .{ .list = try self.typeRefPtr(elem) },
+            .list_fixed => |fixed| .{ .list_fixed = .{ .elem = try self.typeRefPtr(fixed.elem), .len = fixed.len } },
+            .option => |inner| .{ .option = try self.typeRefPtr(inner) },
+            .result => |res| .{ .result = .{
+                .ok = if (res.ok) |ok| try self.typeRefPtr(ok) else null,
+                .err = if (res.err) |err| try self.typeRefPtr(err) else null,
+            } },
+            .tuple => |items| .{ .tuple = blk: {
+                const out = try self.arena.alloc(wit.TypeRef, items.len);
+                for (out, items) |*o, item| o.* = try self.typeRef(item);
+                break :blk out;
+            } },
+            .map => |entry| .{ .map = try self.typeRefPtr(entry) },
+            .stream => |payload| .{ .stream = if (payload) |p| try self.typeRefPtr(p) else null },
+            .future => |payload| .{ .future = if (payload) |p| try self.typeRefPtr(p) else null },
+            .own => |res| .{ .own = self.apply(res) },
+            .borrow => |res| .{ .borrow = self.apply(res) },
+            .named => |n| .{ .named = self.apply(n) },
+            else => ty.kind,
+        } };
+    }
+
+    fn typeRefPtr(self: Renames, ty: *const wit.TypeRef) Allocator.Error!*const wit.TypeRef {
+        const out = try self.arena.create(wit.TypeRef);
+        out.* = try self.typeRef(ty.*);
+        return out;
+    }
+};
+
+/// Hands out the top-level names of the generated file, and the members of the user's `wit_exports`.
+/// WIT keeps interfaces, imports, exports and world types apart, but they all end up in one Zig file once `-`, `:` and `/` turn into `_`.
+/// The first one to ask for a name gets it, and later ones get `__2`, `__3` and so on.
+/// No WIT name can contain `__`, so a suffixed name never takes a real one.
+const Names = struct {
+    arena: Allocator,
+    file: NameSet = .{},
+    exports: NameSet = .{},
+    /// Namespace of each interface the world uses, in file order.
+    interfaces: std.AutoArrayHashMapUnmanaged(*const wit.Interface, Namespace) = .empty,
+    /// Zig names of world-level types and `use` items, by WIT name.
+    world_types: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Names of the `_result` and parameter aliases of exported functions.
+    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Name of the struct holding world-level function imports.
+    imports: []const u8 = "imports",
+
+    const Namespace = struct { pkg: *const wit.Package, name: []const u8 };
+
+    const NameSet = struct {
+        taken: std.StringHashMapUnmanaged(void) = .empty,
+
+        fn claim(self: *NameSet, arena: Allocator, natural: []const u8) Allocator.Error![]const u8 {
+            var name = natural;
+            var n: usize = 2;
+            while ((try self.taken.getOrPut(arena, name)).found_existing) : (n += 1) {
+                name = try std.fmt.allocPrint(arena, "{s}__{d}", .{ natural, n });
+            }
+            return name;
+        }
+    };
+
+    fn claim(self: *Names, wit_name: []const u8) Allocator.Error![]const u8 {
+        return self.file.claim(self.arena, try snakeNameAlloc(self.arena, wit_name));
+    }
+
+    fn iface(self: *const Names, i: *const wit.Interface) []const u8 {
+        return self.interfaces.get(i).?.name;
+    }
+
+    fn addInterface(self: *Names, pkg: *const wit.Package, i: *const wit.Interface) Allocator.Error!void {
+        const id = try std.fmt.allocPrint(self.arena, "{s}:{s}/{s}", .{ pkg.namespace, pkg.name, i.name });
+        try self.interfaces.put(self.arena, i, .{ .pkg = pkg, .name = try self.claim(id) });
+    }
+
+    /// Pick every name that's known before writing starts, in a fixed order.
+    fn assign(self: *Names, root: *const wit.Package, flat: *const FlatWorld) Error!void {
+        _ = try self.claim("cabi_realloc");
+        // The host finds exported functions by name, so those names can't move.
+        var func_imports = false;
+        for (flat.externs) |item| {
+            if (item.ext.body != .func) continue;
+            if (item.ext.kind == .import) func_imports = true;
+            if (item.ext.kind == .import or item.ext.body.func.is_async) continue;
+            // The linear memory is exported as `memory` too, and wasm-tools can't encode both either.
+            if (std.mem.eql(u8, item.ext.name, "memory")) return Error.ReservedExportName;
+            if (nameNeedsEscape(item.ext.name)) continue;
+            _ = try self.claim(item.ext.name);
+            _ = try self.claim(try std.fmt.allocPrint(self.arena, "cabi_post_{s}", .{item.ext.name}));
+        }
+        if (func_imports) self.imports = try self.claim("imports");
+
+        var used: std.AutoHashMapUnmanaged(*const wit.Interface, void) = .empty;
+        for (flat.used) |lookup| try used.put(self.arena, lookup.iface, {});
+        for (root.interfaces) |*i| {
+            if (used.contains(i)) try self.addInterface(root, i);
+        }
+        for (root.deps) |*dep| {
+            for (dep.interfaces) |*i| {
+                if (used.contains(i)) try self.addInterface(dep, i);
+            }
+        }
+
+        // Imports go first, so they keep the plain name when an export has the same one.
+        for ([_]wit.ExternKind{ .import, .@"export" }) |kind| {
+            for (flat.externs) |*item| {
+                if (item.ext.kind != kind) continue;
+                switch (item.ext.body) {
+                    .plain => {
+                        const lookup = item.iface.?;
+                        item.namespace = if (item.ext.named and kind == .import) try self.claim(item.ext.name) else self.iface(lookup.iface);
+                        item.wasm_name = if (item.ext.named) item.ext.name else try fullInterfaceName(self.arena, lookup.pkg.*, lookup.iface.name);
+                    },
+                    .inline_interface => {
+                        item.namespace = try self.claim(item.ext.name);
+                        item.wasm_name = item.ext.name;
+                    },
+                    .func, .value => {},
+                }
+            }
+        }
+
+        // Exported interfaces use their short name, unless two of them share it.
+        // Then both use their full id.
+        for (flat.externs) |*item| {
+            if (item.ext.kind != .@"export") continue;
+            const wanted = switch (item.ext.body) {
+                .plain => if (item.ext.named)
+                    item.ext.name
+                else if (sharesInterfaceName(flat.externs, item.iface.?.iface))
+                    item.namespace
+                else
+                    item.iface.?.iface.name,
+                else => item.ext.name,
+            };
+            item.local = try self.exports.claim(self.arena, try snakeNameAlloc(self.arena, wanted));
+        }
+
+        for (flat.scope) |item| try self.world_types.put(self.arena, item.name(), try self.claim(item.name()));
+    }
+
+    fn alias(self: *Names, fn_prefix: []const u8, part: AliasPart) Error![]const u8 {
+        const key = switch (part) {
+            .result => try std.fmt.allocPrint(self.arena, "{s}\x00", .{fn_prefix}),
+            .param => |p| try std.fmt.allocPrint(self.arena, "{s}\x00{s}", .{ fn_prefix, p }),
+        };
+        const slot = try self.aliases.getOrPut(self.arena, key);
+        if (!slot.found_existing) {
+            var natural: std.Io.Writer.Allocating = .init(self.arena);
+            try zigSanitizeIdent(&natural.writer, fn_prefix);
+            switch (part) {
+                .result => try natural.writer.writeAll("_result"),
+                .param => |p| {
+                    try natural.writer.writeAll("_");
+                    try zigSanitizeIdent(&natural.writer, p);
+                },
+            }
+            slot.value_ptr.* = try self.file.claim(self.arena, try natural.toOwnedSlice());
+        }
+        return slot.value_ptr.*;
+    }
+};
+
+const AliasPart = union(enum) { result, param: []const u8 };
+
+fn sharesInterfaceName(externs: []const WorldExtern, i: *const wit.Interface) bool {
+    for (externs) |item| {
+        if (item.ext.kind != .@"export" or item.ext.body != .plain or item.ext.named) continue;
+        const other = item.iface.?.iface;
+        if (other != i and std.mem.eql(u8, other.name, i.name)) return true;
+    }
+    return false;
+}
+
+/// `wasi:http/types@0.2.0` becomes `wasi_http_types`, `my-type` becomes `my_type`.
+fn snakeNameAlloc(allocator: Allocator, wit_name: []const u8) Allocator.Error![]u8 {
+    const end = std.mem.indexOfScalar(u8, wit_name, '@') orelse wit_name.len;
+    const name = try allocator.dupe(u8, wit_name[0..end]);
+    for (name) |*c| switch (c.*) {
+        '-', ':', '/' => c.* = '_',
+        else => {},
+    };
+    return name;
+}
+
+/// Write the name of a `_result` or parameter alias of an exported function.
+/// `fn_prefix` is the function's `wit_exports` path, like `run` or `handler.handle`.
+fn emitAliasName(w: *std.Io.Writer, r: *Resolver, fn_prefix: []const u8, part: AliasPart) Error!void {
+    try zigIdent(w, try r.names.alias(fn_prefix, part));
+}
 
 /// Emit the per-resource exports the canonical ABI expects:
 ///
@@ -4432,11 +4435,11 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
         const indirect_results = flat_results.items.len > 1;
         const indirect_params = flat_params.items.len > 16;
         if (indirect_params) {
-            try w.writeAll("args_ptr: i32");
+            try w.writeAll("_args_ptr: i32");
         } else {
             for (flat_params.items, 0..) |t, i| {
                 if (i != 0) try w.writeAll(", ");
-                try w.print("p{d}: {s}", .{ i, t.zigName() });
+                try w.print("_f{d}: {s}", .{ i, t.zigName() });
             }
         }
         try w.writeAll(") ");
@@ -4451,7 +4454,7 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
         try w.writeAll("    _realloc_state.enterTask();\n");
 
         if (indirect_params) {
-            try w.writeAll("    const _args_base: usize = @intCast(@as(u32, @bitCast(args_ptr)));\n");
+            try w.writeAll("    const _args_base: usize = @intCast(@as(u32, @bitCast(_args_ptr)));\n");
             var offset: u32 = 0;
             if (m.kind == .method) {
                 try w.writeAll("    const _self: *_exports.");
@@ -4474,7 +4477,7 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
                 try zigIdent(w, iface_name);
                 try w.writeAll(".");
                 try zigIdent(w, res_name);
-                try w.writeAll(".State = @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(p0)))));\n");
+                try w.writeAll(".State = @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(_f0)))));\n");
                 arg_start = 1;
             }
             var slot: usize = arg_start;
@@ -4557,14 +4560,14 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
         try buf.appendSlice(gpa, res_name);
         try zigExportIdent(w, buf.items);
     }
-    try w.writeAll("(p0: i32) void {\n");
+    try w.writeAll("(_f0: i32) void {\n");
     try w.writeAll("    const _Impl = _exports.");
     try zigIdent(w, iface_name);
     try w.writeAll(".");
     try zigIdent(w, res_name);
     try w.writeAll(";\n");
     try w.writeAll("    if (@hasDecl(_Impl, \"destructor\")) {\n");
-    try w.writeAll("        _Impl.destructor(@as(*_Impl.State, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(p0)))))));\n");
+    try w.writeAll("        _Impl.destructor(@as(*_Impl.State, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(_f0)))))));\n");
     try w.writeAll("    }\n");
     try w.writeAll("}\n\n");
 }
@@ -4586,7 +4589,7 @@ test "codegen smoke" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn add(p0: i32, p1: i32) i32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn add(_f0: i32, _f1: i32) i32") != null);
     try testing.expect(std.mem.indexOf(u8, src, "cabi_realloc") != null);
 }
 
@@ -4608,8 +4611,8 @@ test "codegen record + variant + option + result" {
     defer testing.allocator.free(src);
     try testing.expect(std.mem.indexOf(u8, src, "pub const point = struct {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub const outcome = union(enum)") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn move(p0: i32, p1: i32) i32") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn classify(p0: i32) i32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn move(_f0: i32, _f1: i32) i32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn classify(_f0: i32) i32") != null);
 }
 
 test "import lowers option<string> and result<u32, u32> params" {
@@ -4651,9 +4654,9 @@ test "import of an interface with a resource generates wrappers" {
     try testing.expect(std.mem.indexOf(u8, src, "pub const demo_x_counters = struct {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub const counter = struct {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub fn new(_a_initial: u32) _types.counter") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn increment(self: _types.counter)") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn get(self: _types.counter) u32") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn drop(self: _types.counter) void") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn increment(_self: _types.counter)") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn get(_self: _types.counter) u32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn drop(_self: _types.counter) void") != null);
     try testing.expect(std.mem.indexOf(u8, src, ".name = \"[constructor]counter\"") != null);
     try testing.expect(std.mem.indexOf(u8, src, ".name = \"[method]counter.increment\"") != null);
 }
@@ -4820,7 +4823,7 @@ test "resource method with >16 flat params uses indirect-param area on both side
     defer testing.allocator.free(src);
     try testing.expect(std.mem.indexOf(u8, src, "@extern(*const fn (i32) callconv(.c) void") != null);
     try testing.expect(std.mem.indexOf(u8, src, "_argsarea") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "args_ptr: i32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "_args_ptr: i32") != null);
     try testing.expect(std.mem.indexOf(u8, src, "_args_base") != null);
 }
 
@@ -4931,7 +4934,7 @@ test "sync import with stream/future signature emits per-function intrinsics" {
     try testing.expect(std.mem.indexOf(u8, src, "extern \"demo:x/io@0.1.0\" fn @\"[future-read-1]pipe\"(") != null);
     // Compound payloads expose the canonical element layout plus
     // lift/lower so callers can use readRaw/writeRaw buffers.
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn readRaw(handle: _abi.Future, ptr: usize) _abi.CopyOutcome {") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn readRaw(_handle: _abi.Future, _ptr: usize) _abi.CopyOutcome {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub fn lift(_base: usize) T {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub fn lower(_value: T, _base: usize) void {") != null);
 }
@@ -5102,8 +5105,8 @@ test "f32/u32 variant joins to i32 with bit-level reinterpret on both sides" {
     try testing.expect(std.mem.indexOf(u8, src, ".flt => |_v0| @as(i32, @bitCast(_v0))") != null);
     // The export lifts with the matching (i32, i32) core signature and
     // decodes the f32 case from the joined i32 slot.
-    try testing.expect(std.mem.indexOf(u8, src, "export fn make(p0: i32, p1: i32) i32") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".{ .flt = @as(f32, @bitCast(p1)) }") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn make(_f0: i32, _f1: i32) i32") != null);
+    try testing.expect(std.mem.indexOf(u8, src, ".{ .flt = @as(f32, @bitCast(_f1)) }") != null);
 }
 
 test "u32/u64 and f64/u64 variant joins coerce through i64" {
@@ -5122,10 +5125,10 @@ test "u32/u64 and f64/u64 variant joins coerce through i64" {
     defer testing.allocator.free(src);
     // Lifting the u32 case out of the joined i64 slot wraps to the low
     // 32 bits per the spec's CoerceValueIter.
-    try testing.expect(std.mem.indexOf(u8, src, "export fn pick(p0: i32, p1: i64) void") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".small = @as(u32, @bitCast(@as(i32, @truncate(p1))))") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn pick(_f0: i32, _f1: i64) void") != null);
+    try testing.expect(std.mem.indexOf(u8, src, ".small = @as(u32, @bitCast(@as(i32, @truncate(_f1))))") != null);
     // f64 in an i64 slot round-trips via bit reinterpretation.
-    try testing.expect(std.mem.indexOf(u8, src, ".dbl = @as(f64, @bitCast(p1))") != null);
+    try testing.expect(std.mem.indexOf(u8, src, ".dbl = @as(f64, @bitCast(_f1))") != null);
 }
 
 test "list of records lifts and lowers element-wise through the canonical layout" {
@@ -5194,11 +5197,11 @@ test "import wrappers lift single-flat small ints, char, and named types" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "return @as(u8, @truncate(@as(u32, @bitCast(p0))));") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "return @as(i8, @truncate(p0));") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "return _abi.liftChar(@as(u32, @bitCast(p0)));") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return @as(u8, @truncate(@as(u32, @bitCast(_f0))));") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return @as(i8, @truncate(_f0));") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return _abi.liftChar(@as(u32, @bitCast(_f0)));") != null);
     // Single-flat record: field-wise lift, not @enumFromInt garbage.
-    try testing.expect(std.mem.indexOf(u8, src, "return .{ .x = @as(u32, @bitCast(p0)) };") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return .{ .x = @as(u32, @bitCast(_f0)) };") != null);
     // Payload-less variant: discriminant switch with a trap arm.
     try testing.expect(std.mem.indexOf(u8, src, "0 => .{ .a = {} }, 1 => .{ .b = {} }, else => _abi.trap()") != null);
 }
@@ -5255,9 +5258,9 @@ test "char and enum lifts validate through abi helpers" {
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
     // Export param: char validated on the flat lift path.
-    try testing.expect(std.mem.indexOf(u8, src, "const _a_c: _T_a_c = _abi.liftChar(@as(u32, @bitCast(p0)));") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "const _a_c: _T_a_c = _abi.liftChar(@as(u32, @bitCast(_f0)));") != null);
     // Import result: enum discriminant validated against the case count.
-    try testing.expect(std.mem.indexOf(u8, src, "return _abi.liftEnum(color, @as(u32, @bitCast(p0)));") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return _abi.liftEnum(color, @as(u32, @bitCast(_f0)));") != null);
 }
 
 test "sync exports pair enterTask with the post-return exitTask" {
@@ -5271,7 +5274,7 @@ test "sync exports pair enterTask with the post-return exitTask" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn greet(p0: i32, p1: i32) i32 {\n    _realloc_state.enterTask();") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "export fn greet(_f0: i32, _f1: i32) i32 {\n    _realloc_state.enterTask();") != null);
     try testing.expect(std.mem.indexOf(u8, src, "realloc_state.exitTask();\n}") != null);
     try testing.expect(std.mem.indexOf(u8, src, "realloc_state.reset()") == null);
 }
@@ -5297,7 +5300,8 @@ test "map codegen despecializes to list<tuple<K, V>>" {
     try testing.expect(std.mem.indexOf(u8, src, "@extern(*const fn (i32, i32) callconv(.c) void") != null);
 
     // The map layout is the list layout.
-    var resolver: Resolver = .{ .gpa = testing.allocator };
+    var names: Names = .{ .arena = testing.allocator };
+    var resolver: Resolver = .{ .gpa = testing.allocator, .names = &names };
     defer resolver.deinit();
     const pair = pkg.worlds[0].externs[1].body.func.params[0].ty.kind.map;
     const l = try layoutOf(&resolver, .{ .kind = .{ .map = pair } });
@@ -5413,14 +5417,14 @@ test "use chains resolve fields in their defining interface" {
         \\  type word = u8;
         \\}
     );
-    var resolver: Resolver = .{ .gpa = testing.allocator };
+    var names: Names = .{ .arena = arena.allocator() };
+    var resolver: Resolver = .{ .gpa = testing.allocator, .names = &names };
     defer resolver.deinit();
-    for (pkg.interfaces) |iface| {
-        const prefix = try ifacePrefixAlloc(testing.allocator, pkg, iface.name);
-        defer testing.allocator.free(prefix);
-        for (iface.types) |td| try resolver.addWithPrefix(prefix, td);
+    for (pkg.interfaces) |*iface| {
+        try names.addInterface(&pkg, iface);
+        for (iface.types) |td| try resolver.addWithPrefix(names.iface(iface), td);
     }
-    try registerUseAliases(&resolver, &pkg, testing.allocator);
+    try registerUseAliases(&resolver, &pkg);
     resolver.type_scope = "demo_scope_target";
     const ty: wit.TypeRef = .{ .kind = .{ .named = "payload" } };
     try testing.expectEqual(Layout{ .size = 16, .@"align" = 8 }, try layoutOf(&resolver, ty));
@@ -5444,7 +5448,8 @@ test "stream and future indices preserve nested and repeated occurrences" {
         \\  export f: async func(a: nested, b: nested) -> stream<u32>;
         \\}
     );
-    var resolver: Resolver = .{ .gpa = testing.allocator };
+    var names: Names = .{ .arena = testing.allocator };
+    var resolver: Resolver = .{ .gpa = testing.allocator, .names = &names };
     defer resolver.deinit();
     for (pkg.worlds[0].types) |td| try resolver.add(td);
     var occurrences = try findStreamFutureOccurrences(testing.allocator, &resolver, pkg.worlds[0].externs[0].body.func);
@@ -5468,7 +5473,8 @@ test "canonical memory layout matches spec" {
         \\  variant v1 { none, some(u32) }
         \\}
     );
-    var resolver: Resolver = .{ .gpa = testing.allocator };
+    var names: Names = .{ .arena = testing.allocator };
+    var resolver: Resolver = .{ .gpa = testing.allocator, .names = &names };
     defer resolver.deinit();
     for (pkg.worlds[0].types) |t| try resolver.add(t);
     // r1: u8(off 0, sz 1) + 3-byte pad + u32(off 4, sz 4) => size 8, align 4.
@@ -5543,8 +5549,8 @@ test "a resource named types keeps its helpers unambiguous" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn drop(self: _types.types)") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn get(self: _types.types)") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn drop(_self: _types.types)") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn get(_self: _types.types)") != null);
     try testing.expect(std.mem.indexOf(u8, src, "self: types.types") == null);
 }
 
@@ -5570,212 +5576,282 @@ test "intrinsics namespaces follow WIT names and never meet escaped members" {
         "pub const intrinsics_new = struct {",
         "pub const intrinsics_drop = struct {",
         "pub fn new_() _abi.Stream {",
-        "pub fn drop_(self: _types.r) _abi.Stream {",
-        "pub fn intrinsics_drop_(self: _types.r) void {",
+        "pub fn drop_(_self: _types.r) _abi.Stream {",
+        "pub fn intrinsics_drop_(_self: _types.r) void {",
     }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
 }
 
-test "world includes retain branch renames and merge interface imports" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package test:includes;
-        \\interface settings { get: func() -> u32; }
-        \\world base { import settings; export value: func() -> u32; }
-        \\world left { include base with { value as left-value } }
-        \\world right { include base with { value as right-value } }
-        \\world demo { include left; include right; }
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[3], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"left-value\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"right-value\"") != null);
-    try testing.expectEqual(1, std.mem.count(u8, src, "pub const test_includes_settings = struct"));
+/// Run the checks `zig ast-check` does, which catch duplicate and shadowed names.
+fn expectAstCheckClean(src: []const u8) !void {
+    const source = try testing.allocator.dupeSentinel(u8, src, 0);
+    defer testing.allocator.free(source);
+    var tree = try std.zig.Ast.parse(testing.allocator, source, .{});
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(0, tree.errors.len);
+    var zir = try std.zig.AstGen.generate(testing.allocator, tree);
+    defer zir.deinit(testing.allocator);
+    try testing.expect(!zir.hasCompileErrors());
 }
 
-test "world includes resolve interfaces and transitive worlds in dependency packages" {
+/// Generate bindings for the world called `demo`, and check that they would compile.
+fn generateDemo(wit_src: []const u8) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package test:includes;
-        \\world demo { include test:middle/common; }
-        \\package test:middle {
-        \\  world common { include test:base/common; }
-        \\}
-        \\package test:base {
-        \\  interface logger { write: func(); }
-        \\  world common { type num = u32; export value: func() -> num; export logger; }
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "pub const num = u32") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn value() i32") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"test:base/logger#write\"") != null);
+    const pkg = try wit.parse(arena.allocator(), wit_src);
+    const world = for (pkg.worlds) |world| {
+        if (std.mem.eql(u8, world.name, "demo")) break world;
+    } else return error.TestUnexpectedResult;
+    const src = try generateWorld(testing.allocator, pkg, world, .{});
+    errdefer testing.allocator.free(src);
+    try expectAstCheckClean(src);
+    return src;
 }
 
-test "inline interfaces from an included dependency world resolve uses in their own package" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package test:includes;
-        \\world demo { include test:base/common; }
-        \\package test:base {
-        \\  interface types { type num = u32; }
-        \\  world common {
-        \\    import cfg: interface { use types.{num}; get: func() -> num; }
-        \\    export run: interface { use types.{num}; go: func(n: num); }
-        \\  }
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expectEqual(2, std.mem.count(u8, src, "pub const num = _root.test_base_types.types.num;"));
-    try testing.expect(std.mem.indexOf(u8, src, "pub fn get() _root.test_base_types.types.num") != null);
+const BindingsCase = struct { wit: []const u8, has: []const []const u8, lacks: []const []const u8 = &.{} };
+
+fn expectBindings(cases: []const BindingsCase) !void {
+    for (cases) |case| {
+        const src = try generateDemo(case.wit);
+        defer testing.allocator.free(src);
+        for (case.has) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
+        for (case.lacks) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) == null);
+    }
 }
 
-test "included worlds bind the interface version they name" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package test:includes;
-        \\world demo { include test:lib/base@2.0.0; }
-        \\package test:lib@1.0.0 {
-        \\  interface log { type level = u32; write: func(msg: string, level: level); }
-        \\  world base { import log; }
-        \\}
-        \\package test:lib@2.0.0 {
-        \\  interface log { type level = u8; write: func(msg: string, level: level); }
-        \\  world base { import log; }
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "\"test:lib/log@2.0.0\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "@1.0.0") == null);
-    try testing.expect(std.mem.indexOf(u8, src, "pub const level = u8;") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "pub const level = u32;") == null);
+test "world flattening" {
+    try expectBindings(&.{
+        // Renamed copies of one world, sharing an interface import.
+        .{
+            .wit =
+            \\package t:root;
+            \\interface settings { get: func() -> u32; }
+            \\world base { import settings; export value: func() -> u32; }
+            \\world left { include base with { value as left-value } }
+            \\world right { include base with { value as right-value } }
+            \\world demo { include left; include right; }
+            ,
+            .has = &.{ "export fn @\"left-value\"", "export fn @\"right-value\"", "pub const t_root_settings = struct" },
+        },
+        // Includes that reach through dependency packages.
+        .{
+            .wit =
+            \\package t:root;
+            \\world demo { include t:middle/common; include t:base/inline; }
+            \\package t:middle { world common { include t:base/common; } }
+            \\package t:base {
+            \\  interface logger { write: func(); }
+            \\  interface types { type num = u32; }
+            \\  world common { type count = u32; export value: func() -> count; export logger; }
+            \\  world inline { import cfg: interface { use types.{num}; get: func() -> num; } }
+            \\}
+            ,
+            .has = &.{ "pub const count = u32;", "export fn value() i32", "export fn @\"t:base/logger#write\"", "pub fn get() _root.t_base_types.types.num" },
+        },
+        // The version an include names wins over other versions in the file.
+        .{
+            .wit =
+            \\package t:root;
+            \\world demo { include t:lib/base@2.0.0; }
+            \\package t:lib@1.0.0 { interface log { type level = u32; write: func(level: level); } world base { import log; } }
+            \\package t:lib@2.0.0 { interface log { type level = u8; write: func(level: level); } world base { import log; } }
+            ,
+            .has = &.{ "\"t:lib/log@2.0.0\"", "pub const level = u8;" },
+            .lacks = &.{ "@1.0.0", "pub const level = u32;" },
+        },
+        // An empty `use` of another version doesn't pull that version in.
+        .{
+            .wit =
+            \\package t:root;
+            \\world demo { use t:lib/data@1.0.0.{}; import t:lib/data@2.0.0; }
+            \\package t:lib@1.0.0 { interface data { type num = u32; } }
+            \\package t:lib@2.0.0 { interface data { type num = u64; get: func() -> num; } }
+            ,
+            .has = &.{"pub const num = u64;"},
+            .lacks = &.{"pub const num = u32;"},
+        },
+        .{
+            .wit =
+            \\package t:main;
+            \\use t:lib/log@2.0.0 as l;
+            \\use data as local;
+            \\use base as base-alias;
+            \\interface data { get: func() -> u32; }
+            \\world base { export answer: func() -> u32; }
+            \\world demo { import l; import local; include base-alias; }
+            \\package t:lib@2.0.0 { interface log { write: func(msg: string, level: u8); } }
+            ,
+            .has = &.{ "pub const t_lib_log = struct", "\"t:lib/log@2.0.0\"", "pub const t_main_data = struct", "export fn answer() i32" },
+        },
+        .{
+            .wit =
+            \\package t:root;
+            \\interface types { type count = u64; }
+            \\world base { type number = u64; use types.{count}; export get: func() -> number; export total: func() -> count; }
+            \\world demo { type number = u32; include base with { number as big-number, count as big-count } }
+            ,
+            .has = &.{ "pub const number = u32;", "pub const big_number = u64;", "pub const big_count = _root.t_root_types.types.count;", "export fn get() i64", "export fn total() i64" },
+        },
+        .{
+            .wit =
+            \\package t:root;
+            \\use t:lib/data as d;
+            \\interface api { use d.{num}; get: func() -> num; }
+            \\world demo {
+            \\  import api;
+            \\  import cfg: interface { use d.{num}; put: func(n: num); }
+            \\  use d.{num};
+            \\  export run: func(n: num);
+            \\}
+            \\package t:lib { interface data { type num = u64; } }
+            ,
+            .has = &.{ "pub const num = _root.t_lib_data.types.num;", "export fn run(_f0: i64) void" },
+        },
+    });
+}
+
+test "repeated includes are merged at every level" {
+    var wit_src: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer wit_src.deinit();
+    const w = &wit_src.writer;
+    try w.writeAll("package t:root;\ninterface api { get: func(); }\nworld w0 { import api; }\n");
+    for (1..40) |i| try w.print("world w{d} {{ include w{d}; include w{d}; }}\n", .{ i, i - 1, i - 1 });
+    try w.writeAll("world demo { include w39; include w39; }\n");
+    testing.allocator.free(try generateDemo(wit_src.written()));
 }
 
 test "worlds that cannot be flattened are rejected" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     for ([_]struct { Error, []const u8 }{
-        .{ Error.UnknownWorld, "package test:a; world demo { include test:absent/common; }" },
-        .{ Error.UnknownInterface, "package test:a; world demo { import absent; }" },
+        .{ Error.UnknownWorld, "package t:a; world demo { include t:absent/common; }" },
+        .{ Error.UnknownInterface, "package t:a; world demo { import absent; }" },
+        .{
+            Error.UnknownInterface,
+            \\package t:a;
+            \\world demo { import api: interface { use t:lib/data@2.0.0.{num}; get: func() -> num; } }
+            \\package t:lib@1.0.0 { interface data { type num = u32; } }
+        },
+        .{ Error.IncludeCycle, "package t:a; world demo { include demo; }" },
         .{
             Error.DuplicateName,
-            \\package test:a;
+            \\package t:a;
             \\world base { export value: func() -> u32; }
             \\world left { include base; }
             \\world right { include base; }
             \\world demo { include left; include right; }
         },
+        .{ Error.DuplicateName, "package t:a; world base { type number = u64; } world demo { type number = u32; include base; }" },
         .{
             Error.VersionConflict,
-            \\package test:a;
-            \\world demo { import test:lib/log@1.0.0; include test:lib/base@2.0.0; }
-            \\package test:lib@1.0.0 { interface log { write: func(); } }
-            \\package test:lib@2.0.0 { interface log { write: func(); } world base { import log; } }
+            \\package t:a;
+            \\world demo { import t:lib/log@1.0.0; include t:lib/base@2.0.0; }
+            \\package t:lib@1.0.0 { interface log { write: func(); } }
+            \\package t:lib@2.0.0 { interface log { write: func(); } world base { import log; } }
         },
         .{
             Error.VersionConflict,
-            \\package test:a;
+            \\package t:a;
             \\world demo {
-            \\  import new: interface { use test:lib/data@2.0.0.{num}; get: func() -> num; }
-            \\  import old: interface { use test:lib/data@1.0.0.{num}; get: func() -> num; }
+            \\  import new: interface { use t:lib/data@2.0.0.{num}; get: func() -> num; }
+            \\  import old: interface { use t:lib/data@1.0.0.{num}; get: func() -> num; }
             \\}
-            \\package test:lib@1.0.0 { interface data { type num = u32; } }
-            \\package test:lib@2.0.0 { interface data { type num = u64; } }
-        },
-        .{
-            Error.UnknownInterface,
-            \\package test:a;
-            \\world demo { import api: interface { use test:lib/data@2.0.0.{num}; get: func() -> num; } }
-            \\package test:lib@1.0.0 { interface data { type num = u32; } }
-        },
-        .{ Error.IncludeCycle, "package test:a; world demo { include demo; }" },
-    }) |case| {
-        const pkg = try wit.parse(a, case[1]);
-        try testing.expectError(case[0], generateWorld(testing.allocator, pkg, pkg.worlds[pkg.worlds.len - 1], .{}));
-    }
-}
-
-test "file-level use aliases name interfaces for world imports" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package test:includes;
-        \\use test:lib/log@2.0.0 as l;
-        \\world demo { import l; }
-        \\package test:lib@2.0.0 { interface log { write: func(msg: string, level: u8); } }
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "pub const test_lib_log = struct") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "\"test:lib/log@2.0.0\"") != null);
-}
-
-test "world flattening follows local aliases and ignores unused package versions" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
-        .{
-            \\package t:lib@1.0.0;
-            \\interface data { type num = u32; }
-            \\world demo { import t:lib/data@2.0.0; }
-            \\package t:lib@2.0.0 { interface data { type num = u64; get: func() -> num; } }
-            ,
-            "pub const num = u64;",
-            "pub const num = u32;",
-        },
-        .{
-            \\package t:main;
-            \\world demo { use t:lib/data@1.0.0.{}; import t:lib/data@2.0.0; }
             \\package t:lib@1.0.0 { interface data { type num = u32; } }
-            \\package t:lib@2.0.0 { interface data { type num = u64; get: func() -> num; } }
-            ,
-            "pub const num = u64;",
-            "pub const num = u32;",
+            \\package t:lib@2.0.0 { interface data { type num = u64; } }
         },
-        .{
-            \\package t:main;
-            \\use data as local;
-            \\interface data { get: func() -> u32; }
-            \\world demo { import local; }
-            ,
-            "pub const t_main_data = struct",
-            null,
-        },
-        .{
-            \\package t:main;
-            \\use base as local;
-            \\world base { export answer: func() -> u32; }
-            \\world demo { include local; }
-            ,
-            "export fn answer() i32",
-            null,
-        },
+        .{ Error.ReservedExportName, "package t:a; world demo { export memory: func() -> u32; }" },
     }) |case| {
-        const pkg = try wit.parse(a, case[0]);
-        const src = try generateWorld(testing.allocator, pkg, pkg.worlds[pkg.worlds.len - 1], .{});
-        defer testing.allocator.free(src);
-        try testing.expect(std.mem.indexOf(u8, src, case[1]) != null);
-        if (case[2]) |absent| try testing.expect(std.mem.indexOf(u8, src, absent) == null);
+        try testing.expectError(case[0], generateDemo(case[1]));
     }
 }
 
-test "repeated includes are merged at every level" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var wit_src: std.Io.Writer.Allocating = .init(arena.allocator());
-    const w = &wit_src.writer;
-    try w.writeAll("package t:main;\ninterface api { get: func(); }\nworld w0 { import api; }\n");
-    for (1..41) |i| try w.print("world w{d} {{ include w{d}; include w{d}; }}\n", .{ i, i - 1, i - 1 });
-    const pkg = try wit.parse(arena.allocator(), wit_src.written());
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[40], .{});
-    defer testing.allocator.free(src);
-    try testing.expectEqual(1, std.mem.count(u8, src, "pub const t_main_api = struct"));
+test "generated names never collide or shadow each other" {
+    try expectBindings(&.{
+        // Interface ids, kebab names and `imports` that all want the same Zig name.
+        .{
+            .wit =
+            \\package t:root;
+            \\world demo {
+            \\  import t-dep-api: interface { put: func(); }
+            \\  import t:dep/api;
+            \\  import imports: interface { put: func(); }
+            \\  import get: func();
+            \\  import a:b-c/d;
+            \\  import a:b/c-d;
+            \\  import api: interface { type number = u32; get: func() -> number; }
+            \\  export api: interface { type number = u64; put: func() -> number; }
+            \\}
+            \\package t:dep { interface api { get: func(); } }
+            \\package a:b-c { interface d { f: func() -> u64; } }
+            \\package a:b { interface c-d { g: func() -> u32; } }
+            ,
+            .has = &.{
+                "pub const t_dep_api = struct", "pub const t_dep_api__2 = struct",
+                "pub const imports = struct",   "pub const imports__2 = struct",
+                "pub const a_b_c_d = struct",   "pub const a_b_c_d__2 = struct",
+                "pub const api = struct",       "pub const api__2 = struct",
+                "export fn @\"api#put\"() i64", "_exports.api.put()",
+            },
+        },
+        // Exports whose `wit_exports` names, aliases or task-return helpers would clash.
+        .{
+            .wit =
+            \\package t:root;
+            \\world demo {
+            \\  export t:a/api;
+            \\  export t:b/api;
+            \\  export foo-bar: func(x: option<u32>);
+            \\  export foo: interface { bar: func(x: option<u64>); }
+            \\  export baz-qux: async func();
+            \\  export baz: interface { qux: async func(); }
+            \\  export c: func(int: option<u32>);
+            \\}
+            \\package t:a { interface api { get: func() -> option<u32>; } }
+            \\package t:b { interface api { get: func() -> option<u64>; } }
+            ,
+            .has = &.{
+                "pub const t_a_api_get_result = ?u32;", "pub const t_b_api_get_result = ?u64;",
+                "_exports.t_a_api.get()",               "_exports.t_b_api.get()",
+                "pub const foo_bar_x = ?u32;",          "pub const foo_bar_x__2 = ?u64;",
+                "fn _task_return_helper_baz_qux(",      "fn _task_return_helper_baz_qux__2(",
+                "pub const @\"c_int\" = ?u32;",
+            },
+        },
+        // World types named like the generator's own parameters, locals, symbols and aliases.
+        .{
+            .wit =
+            \\package t:root;
+            \\interface api {
+            \\  resource handle { value: func() -> u32; }
+            \\  resource thing { f0: func() -> u32; handle: func() -> stream<u32>; packed: func() -> stream<u32>; }
+            \\  buf: func() -> stream<u8>;
+            \\  dst: func() -> future<u32>;
+            \\}
+            \\world demo {
+            \\  import api;
+            \\  type p0 = u64;
+            \\  type alignment = u32;
+            \\  type self = u8;
+            \\  type state = u8;
+            \\  type value = u8;
+            \\  type n = u8;
+            \\  type ptr = u8;
+            \\  type ends = u8;
+            \\  type packed-val = u8;
+            \\  type go = u64;
+            \\  type cabi-post-go = u32;
+            \\  type get-result = u8;
+            \\  type intrinsics-numbers = u32;
+            \\  export run: func(x: p0) -> alignment;
+            \\  export go: func() -> go;
+            \\  export get: func(%result: option<u32>) -> option<get-result>;
+            \\  export numbers: async func() -> stream<u32>;
+            \\}
+            ,
+            .has = &.{
+                "pub const p0 = u64;",                    "export fn run(_f0: i64) i32",
+                "pub const go__2 = u64;",                 "pub const cabi_post_go__2 = u32;",
+                "export fn go() i64",                     "pub const get_result = u8;",
+                "pub const get_result__2 = ?get_result;", "pub const get_result__3 = ?u32;",
+                "pub const intrinsics_numbers = u32;",    "pub const intrinsics_numbers__2 = struct",
+            },
+        },
+    });
 }

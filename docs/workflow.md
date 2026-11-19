@@ -56,9 +56,9 @@ Open it if you're curious.
 Here are the parts to look for:
 
 - `cabi_realloc`, which is exported automatically.
-- `export fn add(p0: i32, p1: i32) i32`, a wrapper (called a thunk) that bitcasts two `i32` inputs to `u32`.
+- `export fn add(_f0: i32, _f1: i32) i32`, a wrapper (called a thunk) that bitcasts two `i32` inputs to `u32`.
   It calls `_exports.add(...)` and returns the result.
-- `export fn greet(p0: i32, p1: i32) i32`, a thunk that rebuilds a `[]const u8` from the canonical pointer and length.
+- `export fn greet(_f0: i32, _f1: i32) i32`, a thunk that rebuilds a `[]const u8` from the canonical pointer and length.
   It calls `_exports.greet(...)`.
   It writes the returned slice pointer and length into a small static return area.
   The return area address is the single `i32` result.
