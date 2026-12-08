@@ -22,7 +22,7 @@ For WASI 0.3, there is also a `std.Io` implementation, so a component can use `s
 
 ## Requirements
 
-- Zig `0.18.0-dev.1725+92560fcad` or newer
+- Zig 0.18
 - [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools)
 - [Wasmtime](https://wasmtime.dev) 51 or newer to run the components
 - A Rust toolchain, only for the examples that use a Rust host
