@@ -1,4 +1,4 @@
-# zig-wasi-components
+# WASI components (component model) support for Zig
 
 Write WebAssembly components in Zig.
 
