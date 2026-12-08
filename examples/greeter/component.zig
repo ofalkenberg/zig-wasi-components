@@ -11,7 +11,7 @@ comptime {
 pub const wit_exports = struct {
     pub fn greet(name: []const u8) u32 {
         // Round-trip through the host-provided log import so the
-        // demo also exercises Zig → host calls.
+        // demo also exercises Zig -> host calls.
         var buf: [128]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "hello {s}", .{name}) catch name;
         bindings.imports.log(msg);

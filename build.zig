@@ -5,7 +5,7 @@ fn addWitTreeAsInputs(b: *std.Build, run: *std.Build.Step.Run, rel_root: []const
     // Resolve against the package root rather than the cwd, so this also
     // works when another project depends on this package.
     // A fetched copy ships without examples/; their steps just can't run.
-    var dir = b.root.openDir(io, rel_root, .{ .iterate = true }) catch |e| switch (e) {
+    var dir = b.package.root.openDir(io, rel_root, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => return,
         else => std.debug.panic("addWitTreeAsInputs: cannot open '{s}': {t}", .{ rel_root, e }),
     };
@@ -34,6 +34,9 @@ const ComponentSpec = struct {
     root_source: []const u8,
     wit: []const u8,
     world: []const u8,
+    /// The guest uses `wasi3.Io`.
+    /// It targets wasm32-wasi, where std has file handles, and exports its function table for `thread.new-indirect`.
+    std_io: bool = false,
 };
 
 const Component = struct {
@@ -59,7 +62,7 @@ fn addComponent(
 
     const guest_mod = b.createModule(.{
         .root_source_file = b.path(spec.root_source),
-        .target = wasm_target,
+        .target = if (spec.std_io) b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }) else wasm_target,
         .optimize = .ReleaseSmall,
         .imports = &.{
             .{ .name = "zig_wasi_components", .module = mod },
@@ -77,6 +80,7 @@ fn addComponent(
     });
     guest.entry = .disabled;
     guest.rdynamic = true;
+    guest.export_table = spec.std_io;
 
     const embed = b.addSystemCommand(&.{ "wasm-tools", "component", "embed" });
     embed.addFileArg(b.path(spec.wit));
@@ -538,14 +542,11 @@ pub fn build(b: *std.Build) void {
     const stream_step = b.step("stream-demo", "Build the typed stream<T> demo component");
     stream_step.dependOn(&stream_install.step);
 
-    // ----- wasi-demo-p3: the `wasi3` convenience module against WASI 0.3.2 -----
-    // The main guest targets the real `wasi:cli/command@0.3.2` world
-    // (wit/cli.wit is the final upstream package set, fully resolved).
-    // A second guest drives the wasi3 http client wrappers from a
-    // `wasi:http/service@0.3.2` handler; serve it with
-    // `wasmtime serve -S p3,cli -W component-model-async,component-model-more-async-builtins`.
-    // Wasmtime implements the 0.3.0 interfaces and links the 0.3.2
-    // imports through semver-compatible resolution.
+    // The main `wasi3` demo guest targets the real `wasi:cli/command@0.3.3` world (wit/cli.wit is the final upstream package set, fully resolved).
+    // A second guest drives the wasi3 http client wrappers from a `wasi:http/service@0.3.3` handler.
+    // Serve it with `wasmtime serve -S p3,cli -W component-model-async,component-model-more-async-builtins`.
+    //
+    // Wasmtime implements the 0.3.0 interfaces and links the 0.3.3 imports through semver-compatible resolution.
     const p3 = addComponent(b, generator, mod, wasm_target, .{
         .name = "wasi-demo-p3",
         .root_source = "examples/wasi-demo-p3/component.zig",
@@ -562,9 +563,22 @@ pub fn build(b: *std.Build) void {
     });
     const p3http_install = b.addInstallFile(p3http.file, "wasm/wasi-http-check.component.wasm");
 
-    const p3_step = b.step("wasi-demo-p3", "Build the wasi3 (WASI 0.3.2) convenience-module demo");
+    const p3_step = b.step("wasi-demo-p3", "Build the wasi3 (WASI 0.3.3) convenience-module demo");
     p3_step.dependOn(&p3_install.step);
     p3_step.dependOn(&p3http_install.step);
+
+    // A command that only uses std.Io, backed by `wasi3.Io`.
+    // Run it with `wasmtime run -S p3 -W component-model-async,component-model-more-async-builtins,component-model-threading --dir .::.`.
+    const std_io = addComponent(b, generator, mod, wasm_target, .{
+        .name = "std-io",
+        .root_source = "examples/std-io/component.zig",
+        .wit = "examples/wasi-demo-p3/wit/cli.wit",
+        .world = "command",
+        .std_io = true,
+    });
+    const std_io_install = b.addInstallFile(std_io.file, "wasm/std-io.component.wasm");
+    const std_io_step = b.step("std-io", "Build the std.Io demo (WASI 0.3.3 with cooperative threads)");
+    std_io_step.dependOn(&std_io_install.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

@@ -26,12 +26,8 @@
 //! };
 //! ```
 //!
-//! The wrapper is generic over the bindings type so it works against
-//! any world whose imports include the relevant WASI interfaces. Zig
-//! only semantically analyses a generic instantiation on the paths
-//! that are actually called, so importing this module does not force
-//! the caller's world to include every interface — only the ones whose
-//! helpers are exercised.
+//! The wrapper is generic over the bindings type, so it works with any world that imports the WASI interfaces it uses.
+//! Zig only compiles the helpers a program calls, so a world needs just the interfaces behind those.
 //!
 //! Blocking model: stream reads/writes use the synchronous canonical
 //! built-ins, which suspend the calling task until progress is made;
@@ -45,6 +41,10 @@ const common = @import("wasi_common.zig");
 pub fn Wasi3(comptime b: type) type {
     return struct {
         pub const bindings = b;
+
+        /// A `std.Io` implementation over this world's imports.
+        /// See `wasi3_io.zig` for what it needs from the build.
+        pub const Io = @import("wasi3_io.zig").Io(b);
 
         pub const StreamError = common.StreamError;
         pub const FsError = common.FsError;
@@ -203,7 +203,7 @@ pub fn Wasi3(comptime b: type) type {
             pub fn vars() []const struct { []const u8, []const u8 } {
                 if (vars_cache) |c| return c;
                 const fresh = b.wasi_cli_environment.get_environment();
-                vars_cache = common.dupeTuplesStable(std.heap.wasm_allocator, fresh);
+                vars_cache = common.dupeTuplesStable(abi.allocator, fresh);
                 return vars_cache.?;
             }
 
@@ -283,7 +283,7 @@ pub fn Wasi3(comptime b: type) type {
             fn cachedPreopens() []const struct { fst.types.descriptor, []const u8 } {
                 if (preopens_cache) |c| return c;
                 const fresh = fsp.get_directories();
-                preopens_cache = common.dupeTuplesStable(std.heap.wasm_allocator, fresh);
+                preopens_cache = common.dupeTuplesStable(abi.allocator, fresh);
                 return preopens_cache.?;
             }
 
@@ -589,9 +589,8 @@ pub fn Wasi3(comptime b: type) type {
                     return r.data;
                 }
 
-                /// Drop the connection's streams, futures and socket.
-                /// Idempotent — `defer conn.close()` plus a final
-                /// `conn.close()` on the happy path will not double-drop.
+                /// Drops the connection's streams, futures and socket.
+                /// Calling it twice is fine, so `defer conn.close()` can sit next to an explicit close.
                 pub fn close(self: *TcpStream) void {
                     if (self.closed) return;
                     self.closed = true;

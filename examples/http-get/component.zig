@@ -98,7 +98,7 @@ fn fetch(gpa: std.mem.Allocator, url: []const u8) ![]u8 {
         .err => return error.SetSchemeFailed,
     }
 
-    // outgoing-handler.handle(req, Some(empty-options)) → result<future, error-code>.
+    // outgoing-handler.handle(req, Some(empty-options)) -> result<future, error-code>.
     const opts = wht.resources.request_options.new();
     const handle_res = wsh.handle(req, opts);
     req_consumed = true;

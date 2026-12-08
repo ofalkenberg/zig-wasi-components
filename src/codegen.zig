@@ -1,43 +1,15 @@
-//! Canonical-ABI code generator.
+//! Canonical ABI code generator.
 //!
-//! Given a parsed `wit.Package`, emits a `.zig` file that the user's
-//! component can `@import`. The generated bindings:
+//! Given a parsed `wit.Package` and a world, it emits a Zig file that the component imports.
+//! The bindings declare a Zig type for each WIT type, and a wrapper for each import that lowers its arguments and lifts its results.
+//! Each export gets an `export fn` with the core wasm signature, which lifts the parameters, calls the user's `wit_exports.<name>`, and lowers the result.
+//! Sync exports also get a `cabi_post_<name>` hook, which frees the memory of the call once the host has read the results.
+//! The bindings also export `cabi_realloc`.
 //!
-//!   * declare Zig types matching each WIT type definition (record →
-//!     struct, variant → `union(enum)`, enum → `enum`, flags → packed
-//!     struct, list → slice, string → `[]const u8`, option → `?T`,
-//!     result → `union(enum) { ok: T, err: E }`, tuple → struct,
-//!     resource → distinct integer handle type);
-//!   * declare a host-import namespace `imports` containing one
-//!     `@extern` per WIT import plus a Zig wrapper that lowers
-//!     arguments and lifts results;
-//!   * for each WIT export, emit an `export fn` matching the
-//!     canonical-ABI core wasm signature. The function lifts its
-//!     parameters (either directly from flat core values, or via the
-//!     `args_ptr` indirection when there are more than 16 flat
-//!     params), invokes the user's `wit_exports.<name>`, and lowers
-//!     the return value either directly (when the result fits in a
-//!     single flat core value) or by writing the value into a static
-//!     return-area buffer using the canonical *memory* layout and
-//!     returning its address. A matching `cabi_post_<name>`
-//!     is emitted that resets the realloc arena;
-//!   * export `cabi_realloc`.
+//! Memory layouts follow `design/mvp/CanonicalABI.md` in the component model spec.
 //!
-//! The "canonical memory layout" used by indirect returns and by
-//! list elements follows the rules in
-//! `design/mvp/CanonicalABI.md` of the component-model spec:
-//! primitives have natural alignment and size; records/tuples lay
-//! out their fields left-to-right with alignment padding; variants
-//! pack a discriminant (1/2/4 bytes by case count) plus the largest
-//! payload, aligned to the maximum of the discriminant alignment
-//! and any payload alignment.
-//!
-//! Scope notes: the full canonical-ABI surface of WIT 0.2.x and the
-//! stabilized parts of 0.3.x is mapped — including `async` functions
-//! (`[async-lift]` / `[async-lower]`), per-payload `stream<T>` /
-//! `future<T>` intrinsics, and `error-context` handles. The only
-//! types that still return `Error.Unsupported` are the spec-illegal
-//! corners (flags with > 32 labels, multi-named result tuples).
+//! The whole canonical ABI of WIT 0.2.x and the stable parts of 0.3.x is covered, async functions, streams, futures and `error-context` included.
+//! Only corners the spec rules out, such as flags with more than 32 labels, return `Error.Unsupported`.
 
 const std = @import("std");
 const wit = @import("wit.zig");
@@ -71,8 +43,7 @@ fn memberNameAlloc(gpa: Allocator, name: []const u8, reserved: []const []const u
 const iface_reserved_names: []const []const u8 = &.{ "types", "resources" };
 
 // =====================================================================
-// Resolver — pools every type definition that should be visible
-// to a code-generation walk over a given world.
+// Resolver: pools every type definition a code-generation walk over a world can see.
 // =====================================================================
 
 const ExportedResource = struct {
@@ -659,10 +630,8 @@ fn zigExportIdent(w: *std.Io.Writer, raw: []const u8) Error!void {
     }
 }
 
-/// Emit a parameter name that cannot shadow any same-named WIT type.
-/// Used in import wrapper signatures and bodies — a WIT method like
-/// `outgoing_request_new(headers: headers)` would otherwise have the
-/// param `headers` shadow the type `headers`.
+/// Emit a parameter name that cannot shadow a WIT type of the same name.
+/// Otherwise the parameter of `outgoing-request.new(headers: headers)` would shadow the `headers` type.
 fn emitParamName(w: *std.Io.Writer, raw_name: []const u8) Error!void {
     try w.writeAll("_a_");
     try zigIdentPart(w, raw_name);
@@ -864,14 +833,9 @@ fn emitLowerImportSlots(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, expr: 
             try w.print("        const _p{d} = {s};\n", .{ slot.*, expr });
             slot.* += 1;
         },
-        .string => {
-            try w.print("        const _p{d}: i32 = @bitCast(@as(u32, @intCast(@intFromPtr({s}.ptr))));\n", .{ slot.*, expr });
-            try w.print("        const _p{d}: i32 = @bitCast(@as(u32, @intCast({s}.len)));\n", .{ slot.* + 1, expr });
-            slot.* += 2;
-        },
-        .list, .map => |inner| {
+        .string, .list, .map => {
             try w.print("        const _p{d}: i32 = @bitCast(@as(u32, @intCast(", .{slot.*});
-            try emitLowerListExpr(w, r, inner.*, expr);
+            try emitLowerListExpr(w, r, listElem(ty), expr);
             try w.writeAll(")));\n");
             try w.print("        const _p{d}: i32 = @bitCast(@as(u32, @intCast({s}.len)));\n", .{ slot.* + 1, expr });
             slot.* += 2;
@@ -1078,18 +1042,11 @@ fn emitFlatSlotExpr(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, expr: []co
             if (slot_idx != 0) return Error.Unsupported;
             try w.writeAll(expr);
         },
-        .string => {
-            switch (slot_idx) {
-                0 => try w.print("@as(i32, @bitCast(@as(u32, @intCast(@intFromPtr({s}.ptr)))))", .{expr}),
-                1 => try w.print("@as(i32, @bitCast(@as(u32, @intCast({s}.len))))", .{expr}),
-                else => return Error.Unsupported,
-            }
-        },
-        .list, .map => |inner| {
+        .string, .list, .map => {
             switch (slot_idx) {
                 0 => {
                     try w.writeAll("@as(i32, @bitCast(@as(u32, @intCast(");
-                    try emitLowerListExpr(w, r, inner.*, expr);
+                    try emitLowerListExpr(w, r, listElem(ty), expr);
                     try w.writeAll("))))");
                 },
                 1 => try w.print("@as(i32, @bitCast(@as(u32, @intCast({s}.len))))", .{expr}),
@@ -1434,11 +1391,12 @@ fn emitNamedTypeRef(w: *std.Io.Writer, r: *Resolver, name: []const u8) Error!voi
 // Lifting / lowering across the canonical-ABI memory layout.
 // =====================================================================
 
-/// Emit an expression that lifts a list from linear memory into a
-/// `[]const T`. Punnable elements reinterpret the canonical buffer in
-/// place; everything else copies element-by-element into a fresh
-/// array from the realloc arena, lifting each element through its
-/// canonical layout. `ptr_expr` / `len_expr` must be usize-typed.
+/// Emit an expression that lifts a list from linear memory into a `[]const T`.
+/// `ptr_expr` / `len_expr` must be usize-typed.
+///
+/// Punnable elements reinterpret the canonical buffer as is.
+/// Other elements are lifted one by one, in place when the Zig element fits in its canonical slot, or into a fresh `cabi_realloc` array otherwise.
+/// A fresh array frees the canonical buffer right away, so releasing the lifted value later frees everything.
 fn emitLiftListExpr(w: *std.Io.Writer, r: *Resolver, elem: wit.TypeRef, ptr_expr: []const u8, len_expr: []const u8, zig_type: []const u8) Error!void {
     if (isPunnableListElem(r, elem)) {
         try w.print("@as([*]const @typeInfo({s}).pointer.child, @ptrFromInt({s}))[0..{s}]", .{ zig_type, ptr_expr, len_expr });
@@ -1450,26 +1408,33 @@ fn emitLiftListExpr(w: *std.Io.Writer, r: *Resolver, elem: wit.TypeRef, ptr_expr
     // Re-emitting an anonymous result creates a distinct Zig union.
     // Reuse the element type of the destination slice throughout.
     try w.print("blk_le_{d}: {{ const _lp_{d}: usize = {s}; const _ln_{d}: usize = {s}; const _LT_{d} = @typeInfo({s}).pointer.child; var _lo_{d}: []const _LT_{d} = &.{{}}; ", .{ n, n, ptr_expr, n, len_expr, n, zig_type, n, n });
-    try w.print("if (_ln_{d} != 0) {{ const _lb_{d}: [*]_LT_{d} = @ptrCast(@alignCast(cabi_realloc(null, 0, @alignOf(_LT_{d}), _ln_{d} * @sizeOf(_LT_{d})).?)); ", .{ n, n, n, n, n, n });
-    try w.print("for (0.._ln_{d}) |_li_{d}| _lb_{d}[_li_{d}] = ", .{ n, n, n, n });
+    // Lifting in place never clobbers an unread element: element i is read whole before it is stored, and its Zig slot ends no later than its canonical one.
+    try w.print("if (_ln_{d} != 0) {{ const _lf_{d} = comptime (@sizeOf(_LT_{d}) <= {d} and @alignOf(_LT_{d}) <= {d}); const _lb_{d}: [*]_LT_{d} = if (_lf_{d}) @ptrFromInt(_lp_{d}) else @ptrCast(@alignCast(cabi_realloc(null, 0, @alignOf(_LT_{d}), _ln_{d} * @sizeOf(_LT_{d})).?)); ", .{ n, n, n, el.size, n, el.@"align", n, n, n, n, n, n, n });
+    try w.print("for (0.._ln_{d}) |_li_{d}| {{ const _lv_{d}: _LT_{d} = ", .{ n, n, n, n });
     const base = try std.fmt.allocPrint(r.gpa, "(_lp_{d} + _li_{d} * {d})", .{ n, n, el.size });
     defer r.gpa.free(base);
     const elem_type = try std.fmt.allocPrint(r.gpa, "_LT_{d}", .{n});
     defer r.gpa.free(elem_type);
     try emitLoadMem(w, r, elem, base, 0, elem_type);
-    try w.print("; _lo_{d} = _lb_{d}[0.._ln_{d}]; }} break :blk_le_{d} _lo_{d}; }}", .{ n, n, n, n, n });
+    try w.print("; _lb_{d}[_li_{d}] = _lv_{d}; }} if (!_lf_{d}) _abi.realloc_state.release(@as([*]const u8, @ptrFromInt(_lp_{d}))[0 .. _ln_{d} * {d}]); _lo_{d} = _lb_{d}[0.._ln_{d}]; }} break :blk_le_{d} _lo_{d}; }}", .{ n, n, n, n, n, n, el.size, n, n, n, n, n });
 }
 
-/// Emit an expression yielding the canonical buffer address of `expr`
-/// (a Zig slice) as a usize. Punnable elements pass the slice's own
-/// storage; everything else lowers element-by-element into a buffer
-/// from the realloc arena, which lives until the surrounding task's
-/// exit — the lifetime the host needs to lift it. For an empty slice
-/// no allocation is made and an aligned dangling address is produced
-/// (the spec only checks alignment and bounds for zero-length views).
+/// The element of a string, list or map, which all lower like `list<T>`.
+fn listElem(ty: wit.TypeRef) wit.TypeRef {
+    return switch (ty.kind) {
+        .string => .{ .kind = .u8 },
+        .list, .map => |inner| inner.*,
+        else => unreachable,
+    };
+}
+
+/// Emit an expression yielding the canonical buffer address of `expr` (a Zig slice) as a usize.
+/// Punnable elements pass the slice's own storage.
+/// Everything else is lowered element by element into a `cabi_realloc` buffer, which the caller frees once the callee has read it.
+/// An empty slice gets an aligned in-bounds address and no allocation, since the spec checks alignment and bounds even for zero-length views.
 fn emitLowerListExpr(w: *std.Io.Writer, r: *Resolver, elem: wit.TypeRef, expr: []const u8) Error!void {
     if (isPunnableListElem(r, elem)) {
-        try w.print("@intFromPtr({s}.ptr)", .{expr});
+        try w.print("_abi.sliceAddress({s})", .{expr});
         return;
     }
     const n = r.label_counter;
@@ -1686,13 +1651,9 @@ fn emitStoreMem(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, expr: []const 
         .f32 => try w.print("    @as(*align(4) f32, @ptrFromInt({s} + {d})).* = {s};\n", .{ base, offset, expr }),
         .f64 => try w.print("    @as(*align(8) f64, @ptrFromInt({s} + {d})).* = {s};\n", .{ base, offset, expr }),
         .char => try w.print("    @as(*align(4) u32, @ptrFromInt({s} + {d})).* = {s};\n", .{ base, offset, expr }),
-        .string => {
-            try w.print("    @as(*align(4) u32, @ptrFromInt({s} + {d})).* = @intCast(@intFromPtr({s}.ptr));\n", .{ base, offset, expr });
-            try w.print("    @as(*align(4) u32, @ptrFromInt({s} + {d})).* = @intCast({s}.len);\n", .{ base, offset + 4, expr });
-        },
-        .list, .map => |inner| {
+        .string, .list, .map => {
             try w.print("    @as(*align(4) u32, @ptrFromInt({s} + {d})).* = @intCast(", .{ base, offset });
-            try emitLowerListExpr(w, r, inner.*, expr);
+            try emitLowerListExpr(w, r, listElem(ty), expr);
             try w.writeAll(");\n");
             try w.print("    @as(*align(4) u32, @ptrFromInt({s} + {d})).* = @intCast({s}.len);\n", .{ base, offset + 4, expr });
         },
@@ -2089,32 +2050,104 @@ fn emitLiftFlat(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, slots: []const
     }
 }
 
-fn hasImportedBorrow(r: *Resolver, ty: wit.TypeRef) bool {
+/// Whether `ty`, or a type nested in it, matches.
+/// `matches` decides on a type by returning a bool, or returns null to look inside it.
+fn typeContains(r: *Resolver, ty: wit.TypeRef, comptime matches: fn (*Resolver, wit.TypeRef) ?bool) bool {
+    if (matches(r, ty)) |answer| return answer;
     return switch (ty.kind) {
-        .borrow => |name| r.importedResource(name) != null,
-        .list, .map, .option => |inner| hasImportedBorrow(r, inner.*),
-        .list_fixed => |info| hasImportedBorrow(r, info.elem.*),
-        .result => |info| (if (info.ok) |p| hasImportedBorrow(r, p.*) else false) or
-            (if (info.err) |p| hasImportedBorrow(r, p.*) else false),
+        .list, .map, .option => |inner| typeContains(r, inner.*, matches),
+        .list_fixed => |info| typeContains(r, info.elem.*, matches),
+        .result => |info| (if (info.ok) |p| typeContains(r, p.*, matches) else false) or
+            (if (info.err) |p| typeContains(r, p.*, matches) else false),
         .tuple => |elems| for (elems) |e| {
-            if (hasImportedBorrow(r, e)) break true;
+            if (typeContains(r, e, matches)) break true;
         } else false,
         .named => |name| blk: {
             const scope = r.enterType(name) orelse break :blk false;
             defer scope.deinit();
             break :blk switch (scope.entry.td.body) {
                 .record => |fields| for (fields) |f| {
-                    if (hasImportedBorrow(r, f.ty)) break true;
+                    if (typeContains(r, f.ty, matches)) break true;
                 } else false,
                 .variant => |cases| for (cases) |c| {
-                    if (c.ty) |t| if (hasImportedBorrow(r, t)) break true;
+                    if (c.ty) |t| if (typeContains(r, t, matches)) break true;
                 } else false,
-                .alias => |a| hasImportedBorrow(r, a),
+                .alias => |a| typeContains(r, a, matches),
                 else => false,
             };
         },
         else => false,
     };
+}
+
+/// Whether lowering a value of `ty` copies a list into `cabi_realloc` memory, because Zig and the canonical ABI lay its elements out differently.
+fn lowersIntoMemory(r: *Resolver, ty: wit.TypeRef) bool {
+    return typeContains(r, ty, struct {
+        fn matches(res: *Resolver, t: wit.TypeRef) ?bool {
+            return switch (t.kind) {
+                .list, .map => |inner| !isPunnableListElem(res, inner.*),
+                else => null,
+            };
+        }
+    }.matches);
+}
+
+fn paramsLowerIntoMemory(r: *Resolver, params: []const wit.Param) bool {
+    return for (params) |p| {
+        if (lowersIntoMemory(r, p.ty)) break true;
+    } else false;
+}
+
+/// Whether a lifted value of `ty` points into memory from `cabi_realloc`.
+fn liftsFromMemory(r: *Resolver, ty: wit.TypeRef) bool {
+    return typeContains(r, ty, struct {
+        fn matches(_: *Resolver, t: wit.TypeRef) ?bool {
+            return switch (t.kind) {
+                .string, .list, .map => true,
+                else => null,
+            };
+        }
+    }.matches);
+}
+
+/// Whether an export's lifted arguments hold `cabi_realloc` memory for its task to free when it ends.
+fn argsHoldMemory(r: *Resolver, params: []const wit.Param, indirect_params: bool) bool {
+    if (indirect_params) return true;
+    return for (params) |p| {
+        if (liftsFromMemory(r, p.ty)) break true;
+    } else false;
+}
+
+/// Emits a call that gives the export task the memory behind its lifted arguments, including the area the host passed them in when they didn't fit in core parameters.
+/// The host allocates the area before the values stored in it, so it goes first, matching the order `adopt` expects.
+fn emitAdoptArgs(w: *std.Io.Writer, params: []const wit.Param, indirect_params: bool) Error!void {
+    try w.writeAll("_abi.realloc_state.adopt(.{ ");
+    if (indirect_params) {
+        try w.writeAll("@as([*]const u8, @ptrFromInt(_args_base))[0..1]");
+        if (params.len != 0) try w.writeAll(", ");
+    }
+    for (params, 0..) |p, i| {
+        if (i != 0) try w.writeAll(", ");
+        try emitParamName(w, p.name);
+    }
+    try w.writeAll(" })");
+}
+
+fn hasImportedBorrow(r: *Resolver, ty: wit.TypeRef) bool {
+    return typeContains(r, ty, struct {
+        fn matches(res: *Resolver, t: wit.TypeRef) ?bool {
+            return switch (t.kind) {
+                .borrow => |name| res.importedResource(name) != null,
+                else => null,
+            };
+        }
+    }.matches);
+}
+
+/// A sync call has read its arguments by the time it returns, so the copies lowering made can go then.
+fn emitReleaseLoweredOnReturn(w: *std.Io.Writer, indent: []const u8) Error!void {
+    try w.print("{s}const _lowered = _abi.realloc_state.spanSince(_lowering);\n", .{indent});
+    try w.print("{s}defer _abi.realloc_state.releaseSpan(_lowered);\n", .{indent});
 }
 
 /// The canonical ABI requires imported borrows to be dropped before task completion.
@@ -2214,49 +2247,142 @@ fn emitLowerDirect(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, expr: []con
 // Function wrappers (exports and imports)
 // =====================================================================
 
+/// Canonical ABI `MAX_FLAT_PARAMS`: a call with more flat parameters than this passes them all through one pointer.
+const max_flat_params = 16;
+
+/// Canonical ABI `MAX_FLAT_ASYNC_PARAMS`, the same limit for an `[async-lower]` call.
+const max_flat_async_params = 4;
+
+/// The core parameters of an import call: the handle of a method's resource, then the flattened arguments.
+const CoreParams = struct {
+    flat: std.ArrayList(CoreType),
+    has_self: bool,
+    /// Past the flat limit, the arguments are stored in an argument area and only its address is passed.
+    indirect: bool,
+
+    fn init(r: *Resolver, params: []const wit.Param, has_self: bool, max_flat: usize) Error!CoreParams {
+        var flat: std.ArrayList(CoreType) = .empty;
+        errdefer flat.deinit(r.gpa);
+        if (has_self) try flat.append(r.gpa, .i32);
+        for (params) |p| try flattenType(&flat, r.gpa, r, p.ty);
+        return .{ .flat = flat, .has_self = has_self, .indirect = flat.items.len > max_flat };
+    }
+
+    fn deinit(self: *CoreParams, gpa: Allocator) void {
+        self.flat.deinit(gpa);
+    }
+
+    fn types(self: CoreParams) []const CoreType {
+        return if (self.indirect) &.{.i32} else self.flat.items;
+    }
+
+    fn areaLayout(self: CoreParams, r: *Resolver, params: []const wit.Param) Error!Layout {
+        const handle: Layout = if (self.has_self) .{ .size = 4, .@"align" = 4 } else .{ .size = 0, .@"align" = 1 };
+        return jointLayoutWithLeading(r, handle, params);
+    }
+};
+
+/// Declares `_import_<ident>`, the core function behind a generated import wrapper.
+/// `ret_ptr` adds the address where the callee writes results that don't fit in a return value.
+fn emitImportExtern(w: *std.Io.Writer, indent: []const u8, ident: []const u8, params: CoreParams, ret_ptr: bool, ret: []const u8, module: []const u8, link_name: []const u8) Error!void {
+    try w.print("{s}const _import_", .{indent});
+    try zigIdentPart(w, ident);
+    try w.writeAll(" = @extern(*const fn (");
+    for (params.types(), 0..) |t, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(t.zigName());
+    }
+    if (ret_ptr) {
+        if (params.types().len != 0) try w.writeAll(", ");
+        try w.writeAll("i32");
+    }
+    try w.print(") callconv(.c) {s}, .{{ .name = \"{s}\", .library_name = \"{s}\" }});\n", .{ ret, link_name, module });
+}
+
+/// Where an import call keeps its argument area and the copies lowering makes of list arguments.
+const ArgsHome = enum {
+    /// A local area, and copies freed when the call returns.
+    sync,
+    /// The `Call` struct, which keeps the copies until the callee has read them.
+    async_call,
+};
+
+/// Lowers an import's arguments into the `_p<i>` values of the core call, and returns how many there are.
+/// A method's resource handle comes first.
+fn emitLowerArgs(w: *std.Io.Writer, r: *Resolver, indent: []const u8, params: []const wit.Param, core: CoreParams, home: ArgsHome) Error!usize {
+    const lowers = paramsLowerIntoMemory(r, params);
+    if (lowers) try w.print("{s}const _lowering = _abi.realloc_state.mark();\n", .{indent});
+    var count: usize = 0;
+    if (core.indirect) {
+        switch (home) {
+            .sync => {
+                const l = try core.areaLayout(r, params);
+                try w.print("{s}var _argsarea: [{d}]u8 align({d}) = undefined;\n", .{ indent, l.size, l.@"align" });
+                try w.print("{s}const _args_base: usize = @intFromPtr(&_argsarea);\n", .{indent});
+            },
+            .async_call => try w.print("{s}const _args_base: usize = @intFromPtr(&_call.argsarea);\n", .{indent}),
+        }
+        var offset: u32 = 0;
+        if (core.has_self) {
+            try w.print("{s}@as(*i32, @ptrFromInt(_args_base)).* = @bitCast(@intFromEnum(_self));\n", .{indent});
+            offset = 4;
+        }
+        for (params) |p| {
+            const pl = try layoutOf(r, p.ty);
+            offset = alignTo(offset, pl.@"align");
+            const expr = try paramNameAlloc(r.gpa, p.name);
+            defer r.gpa.free(expr);
+            try emitStoreMem(w, r, p.ty, expr, "_args_base", offset);
+            offset += pl.size;
+        }
+        try w.print("{s}const _p0: i32 = @bitCast(@as(u32, @intCast(_args_base)));\n", .{indent});
+        count = 1;
+    } else {
+        if (core.has_self) {
+            try w.print("{s}const _p0: i32 = @bitCast(@intFromEnum(_self));\n", .{indent});
+            count = 1;
+        }
+        for (params) |p| {
+            const expr = try paramNameAlloc(r.gpa, p.name);
+            defer r.gpa.free(expr);
+            try emitLowerImportSlots(w, r, p.ty, expr, &count);
+        }
+    }
+    if (lowers) switch (home) {
+        .sync => try emitReleaseLoweredOnReturn(w, indent),
+        .async_call => try w.print("{s}_call.lowered = _abi.realloc_state.spanSince(_lowering);\n", .{indent}),
+    };
+    return count;
+}
+
+/// Writes the arguments of a core call: the lowered `_p<i>` values, then the address of the return area if there is one.
+fn emitCallArgs(w: *std.Io.Writer, count: usize, retarea: ?[]const u8) Error!void {
+    for (0..count) |i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.print("_p{d}", .{i});
+    }
+    if (retarea) |area| {
+        if (count != 0) try w.writeAll(", ");
+        try w.print("@as(i32, @bitCast(@as(u32, @intCast(@intFromPtr(&{s})))))", .{area});
+    }
+}
+
 /// `name` preserves the WIT import name; `zig_name` avoids namespace collisions.
 fn emitImportDecl(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_name: []const u8, f: wit.Func, opts: Options) Error!void {
     if (f.is_async) return emitImportDeclAsync(w, r, name, zig_name, f, opts);
     if (f.results.len > 1) return Error.Unsupported;
-    const gpa = std.heap.page_allocator;
-    const result_type = try functionReturnTypeAlloc(r.gpa, zig_name);
-    defer r.gpa.free(result_type);
-    var flat_params: std.ArrayList(CoreType) = .empty;
-    defer flat_params.deinit(gpa);
-    for (f.params) |p| try flattenType(&flat_params, gpa, r, p.ty);
-
+    const gpa = r.gpa;
+    const result_type = try functionReturnTypeAlloc(gpa, zig_name);
+    defer gpa.free(result_type);
+    var core = try CoreParams.init(r, f.params, false, max_flat_params);
+    defer core.deinit(gpa);
     var flat_results: std.ArrayList(CoreType) = .empty;
     defer flat_results.deinit(gpa);
     if (f.results.len == 1) try flattenType(&flat_results, gpa, r, f.results[0].ty);
     const indirect_results = flat_results.items.len > 1;
-    // Canonical ABI: when total flat-params exceed MAX_FLAT_PARAMS (16),
-    // all parameters go through a single i32 pointer to a memory area
-    // sized for the joint param layout.
-    const indirect_params = flat_params.items.len > 16;
 
-    // (1) raw extern.
-    try w.writeAll("    const _import_");
-    try zigIdentPart(w, name);
-    try w.writeAll(" = @extern(*const fn (");
-    if (indirect_params) {
-        try w.writeAll("i32");
-    } else {
-        for (flat_params.items, 0..) |t, i| {
-            if (i != 0) try w.writeAll(", ");
-            try w.writeAll(t.zigName());
-        }
-    }
-    if (indirect_results) {
-        if (indirect_params or flat_params.items.len != 0) try w.writeAll(", ");
-        try w.writeAll("i32");
-    }
-    try w.writeAll(") callconv(.c) ");
-    if (indirect_results or flat_results.items.len == 0) {
-        try w.writeAll("void");
-    } else {
-        try w.writeAll(flat_results.items[0].zigName());
-    }
-    try w.print(", .{{ .name = \"{s}\", .library_name = \"{s}\" }});\n", .{ name, opts.import_module });
+    const ret = if (flat_results.items.len == 1) flat_results.items[0].zigName() else "void";
+    try emitImportExtern(w, "    ", name, core, indirect_results, ret, opts.import_module, name);
 
     try emitDocs(w, f.docs, "    ");
     try w.writeAll("    pub fn ");
@@ -2279,48 +2405,15 @@ fn emitImportDecl(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_name: [
         const l = try layoutOf(r, f.results[0].ty);
         try w.print("        var _retarea: [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
     }
-    var arg_idx: usize = 0;
-    if (indirect_params) {
-        // Joint param layout (records-style: walk params with running
-        // offset and max alignment).
-        const l = try jointLayout(r, f.params);
-        try w.print("        var _argsarea: [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
-        try w.writeAll("        const _args_base: usize = @intFromPtr(&_argsarea);\n");
-        var offset: u32 = 0;
-        for (f.params) |p| {
-            const pl = try layoutOf(r, p.ty);
-            offset = alignTo(offset, pl.@"align");
-            const expr_buf = try paramNameAlloc(gpa, p.name);
-            defer gpa.free(expr_buf);
-            try emitStoreMem(w, r, p.ty, expr_buf, "_args_base", offset);
-            offset += pl.size;
-        }
-        try w.writeAll("        const _p0: i32 = @bitCast(@as(u32, @intCast(_args_base)));\n");
-        arg_idx = 1;
-    } else for (f.params) |p| {
-        const expr_buf = try paramNameAlloc(gpa, p.name);
-        defer gpa.free(expr_buf);
-        try emitLowerImportSlots(w, r, p.ty, expr_buf, &arg_idx);
-    }
+    const argc = try emitLowerArgs(w, r, "        ", f.params, core, .sync);
     try w.writeAll("        ");
-    if (!indirect_results and flat_results.items.len == 1) try w.writeAll("const _f0 = ");
-    try w.writeAll("_import_");
+    if (flat_results.items.len == 1) try w.writeAll("const _f0 = ");
+    try w.writeAll("_abi.call(_import_");
     try zigIdentPart(w, name);
-    try w.writeAll(".*(");
-    var k: usize = 0;
-    while (k < arg_idx) : (k += 1) {
-        if (k != 0) try w.writeAll(", ");
-        try w.print("_p{d}", .{k});
-    }
-    if (indirect_results) {
-        if (arg_idx != 0) try w.writeAll(", ");
-        try w.writeAll("@bitCast(@as(u32, @intCast(@intFromPtr(&_retarea))))");
-    }
-    try w.writeAll(");\n");
-    if (f.results.len == 1 and !indirect_results) {
-        // Direct result: the single flat return value (or none for
-        // zero-flat types like an empty record) lifts through the
-        // standard flat walk, aliased as slot p0.
+    try w.writeAll(", .{");
+    try emitCallArgs(w, argc, if (indirect_results) "_retarea" else null);
+    try w.writeAll("});\n");
+    if (flat_results.items.len == 1) {
         var slot: usize = 0;
         try w.writeAll("        return ");
         try emitLiftFlat(w, r, f.results[0].ty, flat_results.items, &slot, result_type);
@@ -2333,57 +2426,21 @@ fn emitImportDecl(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_name: [
     }
     try w.writeAll("    }\n");
 
-    // Per-function stream/future intrinsics. WASI 0.3 makes heavy use
-    // of *sync* functions that traffic in stream/future handles
-    // (`read-via-stream: func() -> tuple<stream<u8>, future<…>>`), so
-    // these are not an async-only concern.
-    const namespace = try intrinsicsNameAlloc(r.gpa, name);
-    defer r.gpa.free(namespace);
+    // WASI 0.3 has sync functions that return streams and futures, such as `read-via-stream`, so these aren't just for async ones.
+    const namespace = try intrinsicsNameAlloc(gpa, name);
+    defer gpa.free(namespace);
     try emitFuncStreamFutureIntrinsics(w, r, opts.import_module, name, namespace, f);
 }
 
-/// Emit an async-lowered import. The host function is called via the
-/// `[async-lower]<func>` symbol; the return is a packed `i32` whose low
-/// 4 bits are the `Status` (STARTING / STARTED / RETURNED / *_CANCELLED)
-/// and high 28 bits are the subtask handle (or 0 if Status == RETURNED).
-///
-/// For now we synthesise a "blocking" wrapper: it issues the async-lower
-/// call, then drives the result to completion via the root async
-/// `[waitable-set-{new,wait}]` / `[subtask-drop]` builtins. This keeps
-/// the user-facing Zig surface synchronous (same shape as the sync
-/// path), which is the right default for a guest that doesn't itself
-/// run a task scheduler. Real coroutine drive can be layered on later.
+/// An async import gets two surfaces.
+/// `intrinsics_<func>.Call` starts the call without waiting and lifts its results later, for schedulers that wait on many subtasks at once or cancel them.
+/// The plain wrapper blocks on the call with `abi.awaitSubtask`, so it looks just like a sync import.
+/// Blocking only parks the calling thread, and other cooperative threads keep running meanwhile.
 fn emitImportDeclAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_name: []const u8, f: wit.Func, opts: Options) Error!void {
     if (f.results.len > 1) return Error.Unsupported;
-    const gpa = std.heap.page_allocator;
-    const result_type = try functionReturnTypeAlloc(r.gpa, zig_name);
-    defer r.gpa.free(result_type);
-    var flat_params: std.ArrayList(CoreType) = .empty;
-    defer flat_params.deinit(gpa);
-    for (f.params) |p| try flattenType(&flat_params, gpa, r, p.ty);
-
-    const indirect_params = flat_params.items.len > 4; // MAX_FLAT_ASYNC_PARAMS
-    const has_result = f.results.len != 0;
-
-    // Raw extern. Always returns i32 (the packed Status | subtask).
-    try w.writeAll("    const _import_");
-    try zigIdentPart(w, name);
-    try w.writeAll(" = @extern(*const fn (");
-    var sep = false;
-    if (indirect_params) {
-        try w.writeAll("i32");
-        sep = true;
-    } else for (flat_params.items) |t| {
-        if (sep) try w.writeAll(", ");
-        try w.writeAll(t.zigName());
-        sep = true;
-    }
-    if (has_result) {
-        if (sep) try w.writeAll(", ");
-        try w.writeAll("i32");
-        sep = true;
-    }
-    try w.print(") callconv(.c) i32, .{{ .name = \"[async-lower]{s}\", .library_name = \"{s}\" }});\n", .{ name, opts.import_module });
+    const namespace = try intrinsicsNameAlloc(r.gpa, name);
+    defer r.gpa.free(namespace);
+    try emitAsyncCallNamespace(w, r, opts.import_module, name, namespace, f, null);
 
     try emitDocs(w, f.docs, "    ");
     try w.writeAll("    pub fn ");
@@ -2399,107 +2456,123 @@ fn emitImportDeclAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, zig_na
     if (f.results.len == 0) {
         try w.writeAll("void");
     } else {
-        try emitTypeRef(w, r, f.results[0].ty);
+        try w.print("{s}.Call.Result", .{namespace});
     }
     try w.writeAll(" {\n");
+    try w.print("        var _call: {s}.Call = .{{}};\n", .{namespace});
+    if (paramsLowerIntoMemory(r, f.params)) try w.writeAll("        defer _call.releaseArguments();\n");
+    try w.writeAll("        const _status = _abi.awaitSubtask(_call.start(");
+    for (f.params, 0..) |p, i| {
+        if (i != 0) try w.writeAll(", ");
+        try emitParamName(w, p.name);
+    }
+    try w.writeAll("));\n");
+    // Nothing here requests cancellation, so the callee always returns.
+    try w.writeAll("        _std.debug.assert(_status == .returned);\n");
+    if (f.results.len != 0) try w.writeAll("        return _call.result();\n");
+    try w.writeAll("    }\n");
+}
 
-    // Result area allocation (when the function has a result the
-    // async-lower convention requires a pointer-out param even for
-    // single-flat results).
+/// Emits `<namespace>`, which holds the stream and future intrinsics of an async import and the `Call` that issues it through `[async-lower]`.
+/// Methods pass their resource in `self_res`.
+fn emitAsyncCallNamespace(w: *std.Io.Writer, r: *Resolver, module: []const u8, wasm_name: []const u8, namespace: []const u8, f: wit.Func, self_res: ?[]const u8) Error!void {
+    var core = try CoreParams.init(r, f.params, self_res != null, max_flat_async_params);
+    defer core.deinit(r.gpa);
+    var occ = try findStreamFutureOccurrences(r.gpa, r, f);
+    defer occ.deinit(r.gpa);
+    const link_name = try std.fmt.allocPrint(r.gpa, "[async-lower]{s}", .{wasm_name});
+    defer r.gpa.free(link_name);
+
+    try w.print("pub const {s} = struct {{\n", .{namespace});
+    try emitImportExtern(w, "    ", "async_lower", core, f.results.len != 0, "i32", module, link_name);
+    for (occ.items) |o| try emitOnePayloadIntrinsicSet(w, r, module, wasm_name, o);
+    try emitAsyncCall(w, r, f, self_res, core);
+    try w.writeAll("};\n\n");
+}
+
+/// Emits the `Call` struct of an async import: its argument and result areas, `start` and `result`.
+fn emitAsyncCall(w: *std.Io.Writer, r: *Resolver, f: wit.Func, self_res: ?[]const u8, core: CoreParams) Error!void {
+    const has_result = f.results.len != 0;
+    const lowers = paramsLowerIntoMemory(r, f.params);
+
+    try w.writeAll("        /// One call to this function, started without waiting for it.\n");
+    try w.writeAll("        /// The callee reads its arguments from this struct and writes its results into it, so keep it in place until the subtask is over.\n");
+    try w.writeAll("        /// Borrowed string and list arguments must stay valid until then too.\n");
+    try w.writeAll("        /// After that, the same struct can start another call.\n");
+    try w.writeAll("        pub const Call = struct {\n");
     if (has_result) {
         const l = try layoutOf(r, f.results[0].ty);
-        try w.print("        var _retarea: [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
+        try w.print("            retarea: [{d}]u8 align({d}) = undefined,\n", .{ l.size, l.@"align" });
+        try w.writeAll("            lifted: ?Result = null,\n");
+    }
+    if (core.indirect) {
+        const l = try core.areaLayout(r, f.params);
+        try w.print("            argsarea: [{d}]u8 align({d}) = undefined,\n", .{ l.size, l.@"align" });
+    }
+    if (lowers) {
+        try w.writeAll("            /// Copies of list arguments that Zig and the canonical ABI lay out differently.\n");
+        try w.writeAll("            lowered: _abi.Realloc.Span = .{},\n");
+        try w.writeAll("\n");
+        try w.writeAll("            /// Frees the copies `start` made of the list arguments.\n");
+        try w.writeAll("            /// `start` does it right away when the callee has already read them, and otherwise `result` or the next `start` does.\n");
+        try w.writeAll("            /// Call this once the subtask is over if neither will happen.\n");
+        try w.writeAll("            pub fn releaseArguments(_call: *Call) void {\n");
+        try w.writeAll("                _abi.realloc_state.releaseSpan(_call.lowered);\n");
+        try w.writeAll("                _call.lowered = .{};\n");
+        try w.writeAll("            }\n");
     }
 
-    var arg_idx: usize = 0;
-    if (indirect_params) {
-        const l = try jointLayout(r, f.params);
-        try w.print("        var _argsarea: [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
-        try w.writeAll("        const _args_base: usize = @intFromPtr(&_argsarea);\n");
-        var offset: u32 = 0;
-        for (f.params) |p| {
-            const pl = try layoutOf(r, p.ty);
-            offset = alignTo(offset, pl.@"align");
-            const expr_buf = try paramNameAlloc(gpa, p.name);
-            defer gpa.free(expr_buf);
-            try emitStoreMem(w, r, p.ty, expr_buf, "_args_base", offset);
-            offset += pl.size;
-        }
-        try w.writeAll("        const _p0: i32 = @bitCast(@as(u32, @intCast(_args_base)));\n");
-        arg_idx = 1;
-    } else for (f.params) |p| {
-        const expr_buf = try paramNameAlloc(gpa, p.name);
-        defer gpa.free(expr_buf);
-        try emitLowerImportSlots(w, r, p.ty, expr_buf, &arg_idx);
+    try w.writeAll("\n            pub fn start(_call: *Call");
+    if (self_res) |res| {
+        try w.writeAll(", _self: ");
+        try emitIfaceTypePath(w, res);
     }
-
-    try w.writeAll("        const _packed = _import_");
-    try zigIdentPart(w, name);
-    try w.writeAll(".*(");
-    var k: usize = 0;
-    while (k < arg_idx) : (k += 1) {
-        if (k != 0) try w.writeAll(", ");
-        try w.print("_p{d}", .{k});
+    for (f.params) |p| {
+        try w.writeAll(", ");
+        try emitParamName(w, p.name);
+        try w.writeAll(": ");
+        try emitTypeRef(w, r, p.ty);
     }
-    if (has_result) {
-        if (arg_idx != 0) try w.writeAll(", ");
-        try w.writeAll("@bitCast(@as(u32, @intCast(@intFromPtr(&_retarea))))");
+    try w.writeAll(") _abi.SubtaskResult {\n");
+    if (!has_result and !core.indirect and !lowers) try w.writeAll("                _ = _call;\n");
+    if (has_result) try w.writeAll("                _call.lifted = null;\n");
+    if (lowers) try w.writeAll("                _call.releaseArguments();\n");
+    const argc = try emitLowerArgs(w, r, "                ", f.params, core, .async_call);
+    try w.writeAll(if (lowers) "                const _started = " else "                return ");
+    try w.writeAll("_abi.SubtaskResult.unpack(@bitCast(_import_async_lower.*(");
+    try emitCallArgs(w, argc, if (has_result) "_call.retarea" else null);
+    try w.writeAll(")));\n");
+    if (lowers) {
+        try w.writeAll("                if (_started.status != .starting) _call.releaseArguments();\n");
+        try w.writeAll("                return _started;\n");
     }
-    try w.writeAll(");\n");
-
-    // Drive the async call to completion. The status code is in the
-    // low 4 bits, the subtask handle (when non-zero) in the high 28.
-    // If STATUS_RETURNED right away, the result is already in
-    // `_retarea` and there's nothing to wait for — fast path. The
-    // slow path allocates a fresh waitable-set, attaches the
-    // subtask, and blocks until any terminal status is delivered
-    // (RETURNED / START_CANCELLED / RETURN_CANCELLED). Subtask-drop
-    // implicitly unjoins from the set, so the `defer _set.deinit()`
-    // is safe.
-    try w.writeAll("        const _result = _abi.SubtaskResult.unpack(@bitCast(_packed));\n");
-    try w.writeAll("        if (_result.status != .returned) {\n");
-    try w.writeAll("            const _set = _abi.WaitableSet.init();\n");
-    try w.writeAll("            defer _set.deinit();\n");
-    try w.writeAll("            _set.join(_result.subtask);\n");
-    try w.writeAll("            while (true) {\n");
-    try w.writeAll("                const _ev = _set.wait();\n");
-    try w.writeAll("                if (_ev.code == .subtask and _ev.p1 == _result.subtask) {\n");
-    try w.writeAll("                    const _st: _abi.Status = @enumFromInt(_ev.p2);\n");
-    // Cancellation paths: don't panic — leave `_retarea` undefined
-    // and let the caller see the natural junk value. The host
-    // cancelled us; a clean termination is the best we can do here
-    // without an error-shaped return type.
-    try w.writeAll("                    if (_st == .returned or _st == .start_cancelled or _st == .return_cancelled) break;\n");
-    try w.writeAll("                }\n");
     try w.writeAll("            }\n");
-    try w.writeAll("            _abi.root_async.@\"[subtask-drop]\"(_result.subtask);\n");
-    try w.writeAll("        }\n");
 
     if (has_result) {
-        try w.writeAll("        const _base: usize = @intFromPtr(&_retarea);\n");
-        try w.writeAll("        return ");
-        try emitLoadMem(w, r, f.results[0].ty, "_base", 0, result_type);
+        try w.writeAll("\n            pub const Result = ");
+        try emitTypeRef(w, r, f.results[0].ty);
+        try w.writeAll(";\n\n");
+        try w.writeAll("            /// The results, once the subtask has returned (a cancelled call has none).\n");
+        try w.writeAll("            /// Lifting converts lists in place, so the value is kept and later calls return the same one.\n");
+        try w.writeAll("            pub fn result(_call: *Call) Result {\n");
+        if (lowers) try w.writeAll("                _call.releaseArguments();\n");
+        try w.writeAll("                if (_call.lifted) |_r| return _r;\n");
+        try w.writeAll("                const _base: usize = @intFromPtr(&_call.retarea);\n");
+        try w.writeAll("                const _r: Result = ");
+        try emitLoadMem(w, r, f.results[0].ty, "_base", 0, "Result");
         try w.writeAll(";\n");
+        try w.writeAll("                _call.lifted = _r;\n");
+        try w.writeAll("                return _r;\n");
+        try w.writeAll("            }\n");
     }
-    try w.writeAll("    }\n");
-
-    // Per-function stream/future intrinsics for this async import.
-    // The module for these is the same as the function's import
-    // module (no `[export]` prefix — that's only for exports).
-    // emitFuncStreamFutureIntrinsics writes a `pub const … = struct
-    // {…};` — for an import wrapper we're already inside the iface
-    // struct, so the same emit works (the namespace becomes a nested
-    // `pub const intrinsics_<name> = struct {…};`).
-    const namespace = try intrinsicsNameAlloc(r.gpa, name);
-    defer r.gpa.free(namespace);
-    try emitFuncStreamFutureIntrinsics(w, r, opts.import_module, name, namespace, f);
+    try w.writeAll("        };\n");
 }
 
 fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: []const u8, f: wit.Func) Error!void {
     if (f.is_async) return emitCabiExportAsync(w, r, name, dispatch, f);
     if (f.results.len > 1) return Error.Unsupported;
 
-    const gpa = std.heap.page_allocator;
+    const gpa = r.gpa;
     var flat_params: std.ArrayList(CoreType) = .empty;
     defer flat_params.deinit(gpa);
     for (f.params) |p| try flattenType(&flat_params, gpa, r, p.ty);
@@ -2508,7 +2581,7 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
     defer flat_results.deinit(gpa);
     if (f.results.len == 1) try flattenType(&flat_results, gpa, r, f.results[0].ty);
 
-    const indirect_params = flat_params.items.len > 16;
+    const indirect_params = flat_params.items.len > max_flat_params;
     const indirect_results = flat_results.items.len > 1;
 
     try w.writeAll("export fn ");
@@ -2534,6 +2607,14 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
     try w.writeAll("    _realloc_state.enterTask();\n");
 
     try emitLiftedParams(w, r, dispatch, f, indirect_params, flat_params.items);
+    const owns = argsHoldMemory(r, f.params, indirect_params);
+    if (owns) {
+        try w.writeAll("    ");
+        try emitExportScopedIdent(w, "_owner_", name);
+        try w.writeAll(" = ");
+        try emitAdoptArgs(w, f.params, indirect_params);
+        try w.writeAll(";\n");
+    }
 
     if (f.results.len == 0) {
         try w.writeAll("    _exports.");
@@ -2549,11 +2630,9 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
     try w.writeAll(");\n");
     try emitParamBorrowDrops(w, r, f.params);
 
+    var lowers_result = false;
     if (f.results.len == 0) {
         // nothing
-    } else if (flat_results.items.len == 0) {
-        // Zero-flat result (e.g. an empty record): nothing to lower.
-        try w.writeAll("    _ = _result;\n");
     } else if (!indirect_results) {
         try w.writeAll("    return ");
         try emitLowerDirect(w, r, f.results[0].ty, "_result");
@@ -2561,7 +2640,7 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
     } else {
         const ret_buf_name = try retareaNameAlloc(gpa, name);
         defer gpa.free(ret_buf_name);
-        try emitStoreMem(w, r, f.results[0].ty, "_result", ret_buf_name, 0);
+        lowers_result = try emitStoreResult(w, r, f.results[0].ty, ret_buf_name, name);
         try w.writeAll("    return @bitCast(@as(u32, @intCast(");
         try w.writeAll(ret_buf_name);
         try w.writeAll(")));\n");
@@ -2569,28 +2648,16 @@ fn emitCabiExport(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: [
 
     try w.writeAll("}\n\n");
 
-    try emitRetareaAndPostReturn(w, r, name, f.results, indirect_results, flat_results.items);
+    try emitRetareaAndPostReturn(w, r, name, f.results, indirect_results, flat_results.items, .{ .args = owns, .lowered_result = lowers_result });
 }
 
-/// Emit an async-lifted export. The core-module surface is:
+/// Emits an async-lifted export: `[async-lift]<name>`, its `[callback]`, and the `[task-return]` import they call.
 ///
-///   export "[async-lift]<name>" : flat_params -> i32 (CallbackCode)
-///   export "[callback][async-lift]<name>" : (i32, i32, i32) -> i32
-///   import "[export]<iface>"."[task-return]<func>" : flat_results -> ()
-///
-/// The user-side implementation lives at `exports.<dispatch>` and takes
-/// one of two shapes, picked here at comptime.
-///
-///   - A plain `pub fn fname(args) Result`. The generated `[async-lift]`
-///     calls it, lowers the value through `[task-return]`, and exits in
-///     one step.
-///   - A struct with `State`, `start` and `step`. `[async-lift]` runs
-///     `start` and `[callback]` runs `step`. The returned `abi.Step`
-///     picks the next CallbackCode, and the user calls the generated
-///     `taskReturn` thunk at the right point in the machine.
+/// The user's export is either a plain function, which runs to completion and whose result goes straight to `[task-return]`, or a struct with `State`, `start` and `step`.
+/// In the second form, `[async-lift]` runs `start`, the `[callback]` runs `step`, and the user calls the generated `taskReturn` whenever the result is ready.
 fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispatch: []const u8, f: wit.Func) Error!void {
     if (f.results.len > 1) return Error.Unsupported;
-    const gpa = std.heap.page_allocator;
+    const gpa = r.gpa;
     var flat_params: std.ArrayList(CoreType) = .empty;
     defer flat_params.deinit(gpa);
     for (f.params) |p| try flattenType(&flat_params, gpa, r, p.ty);
@@ -2599,18 +2666,12 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     defer flat_results.deinit(gpa);
     if (f.results.len == 1) try flattenType(&flat_results, gpa, r, f.results[0].ty);
 
-    // Async exports still cap params at MAX_FLAT_PARAMS=16 on the lift
-    // side (the MAX_FLAT_ASYNC_PARAMS=4 cap only applies to async-lower
-    // imports — see Concurrency.md flatten_functype).
-    const indirect_params = flat_params.items.len > 16;
-    // task.return lowers the result like *parameters* of a call
-    // (flatten_functype(result as params, [])), so the direct form
-    // carries up to MAX_FLAT_PARAMS=16 flat values and only spills to
-    // a single retarea pointer beyond that.
-    const indirect_results = flat_results.items.len > 16;
+    // The smaller async limit only applies to async-lower imports, not to lifted exports.
+    const indirect_params = flat_params.items.len > max_flat_params;
+    // `task.return` takes the result the way a call takes parameters.
+    const indirect_results = flat_results.items.len > max_flat_params;
 
-    // task.return import. Module = "[export]<iface-prefix-from-name>" or
-    // "[export]$root" if name has no `#`.
+    // Interface exports take `[task-return]` from `[export]<iface>`, and world-level ones from `[export]$root`.
     const hash_idx = std.mem.indexOfScalar(u8, name, '#');
     const tr_module = if (hash_idx) |i|
         try std.fmt.allocPrint(gpa, "[export]{s}", .{name[0..i]})
@@ -2619,12 +2680,7 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     defer gpa.free(tr_module);
     const tr_func = if (hash_idx) |i| name[i + 1 ..] else name;
 
-    // Declared via `@extern(...)` pointer form so the Zig identifier
-    // is unique (sanitized full export name) while the link-name
-    // remains the spec-required `[task-return]<bare-func>`. Without
-    // this, two async exports sharing a bare WIT name across
-    // different interfaces would collide at Zig file scope on the
-    // identifier `@"[task-return]<func>"`.
+    // The Zig name includes the whole export name, since two interfaces can export functions with the same name.
     var tr_ident_buf: std.Io.Writer.Allocating = .init(gpa);
     defer tr_ident_buf.deinit();
     try tr_ident_buf.writer.writeAll("_task_return_");
@@ -2641,12 +2697,8 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     }
     try w.print(") callconv(.c) void, .{{ .name = \"[task-return]{s}\", .library_name = \"{s}\" }});\n\n", .{ tr_func, tr_module });
 
-    // Typed `taskReturn` thunk handed to the state-machine `start`
-    // / `step` functions. The user calls it inline to invoke
-    // `[task-return]<fn>` with a properly lowered result. Emitted as
-    // a free file-scope function so the user can take its address
-    // (`&_task_return_helper_<sanitized>`) when their state-machine
-    // signature uses `*const fn(R) void` instead of `anytype`.
+    // The `taskReturn` handed to a state machine's `start`.
+    // It is a plain function, so `start` can take it as `*const fn (R) void` as well as `anytype`.
     var tr_helper_buf: std.Io.Writer.Allocating = .init(gpa);
     defer tr_helper_buf.deinit();
     try tr_helper_buf.writer.writeAll("_task_return_helper_");
@@ -2666,11 +2718,10 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     if (f.results.len == 0) {
         try w.print("    {s}.*();\n", .{tr_ident});
     } else {
-        try emitTaskReturnLowering(w, r, gpa, f, name, tr_ident, "_value", indirect_results);
+        try emitTaskReturnLowering(w, r, f.results[0].ty, name, tr_ident, "_value", indirect_results);
     }
     try w.writeAll("}\n\n");
 
-    // Main async-lift export: flat_params -> i32 (CallbackCode).
     try w.writeAll("export fn ");
     try zigExportAsyncLiftIdent(w, name);
     try w.writeAll("(");
@@ -2686,17 +2737,15 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     try w.writeAll("    _realloc_state.enterTask();\n");
 
     try emitLiftedParams(w, r, dispatch, f, indirect_params, flat_params.items);
+    if (argsHoldMemory(r, f.params, indirect_params)) {
+        try w.writeAll("    const _owner = ");
+        try emitAdoptArgs(w, f.params, indirect_params);
+        try w.writeAll(";\n");
+    } else {
+        try w.writeAll("    const _owner: _abi.Realloc.Owner = .none;\n");
+    }
 
-    // Two-way dispatch on the user's export. If they wrote a plain
-    // `pub fn fname(args) Result` we take the eager path: invoke,
-    // task.return, and let `async_cleanup.lift_outcome()` decide the
-    // CallbackCode. If they wrote `pub const fname = struct { State,
-    // start, step }` we take the typed state-machine path: alloc a
-    // slot, call `.start(state, taskReturn, args)`, dispatch the
-    // returned `abi.Step` to either EXIT, YIELD, or WAIT(set). The
-    // matching `[callback]` mirrors the dispatch — see below. Both
-    // branches compile because the dead branch is pruned by Zig at
-    // analysis time (comptime-known condition).
+    // The condition is known at compile time, so only the branch for the user's form of the export is analyzed.
     try w.writeAll("    if (comptime @typeInfo(@TypeOf(_exports.");
     try emitDispatchPath(w, dispatch);
     try w.writeAll(")) == .type) {\n");
@@ -2704,7 +2753,7 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     try emitDispatchPath(w, dispatch);
     try w.writeAll(";\n");
     try w.writeAll("        const _Slots = _abi.StateSlots(_Sm.State);\n");
-    try w.writeAll("        const _state = _Slots.alloc();\n");
+    try w.writeAll("        const _state = _Slots.alloc(_owner);\n");
     try w.print("        const _step = _Sm.start(_state, &{s}", .{tr_helper});
     for (f.params) |p| {
         try w.writeAll(", ");
@@ -2735,7 +2784,7 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
         }
         try w.writeAll(");\n");
         try emitParamBorrowDrops(w, r, f.params);
-        try emitTaskReturnLowering(w, r, gpa, f, name, tr_ident, "_result", indirect_results);
+        try emitTaskReturnLowering(w, r, f.results[0].ty, name, tr_ident, "_result", indirect_results);
     }
 
     try emitCleanupOutcomeEpilogue(w);
@@ -2744,17 +2793,11 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     if (indirect_results) {
         const l = try layoutOf(r, f.results[0].ty);
         try w.writeAll("var ");
-        try emitRetareaIdent(w, name);
+        try emitExportScopedIdent(w, "_retarea_", name);
         try w.print(": [{d}]u8 align({d}) = undefined;\n\n", .{ l.size, l.@"align" });
     }
 
-    // Callback. Mirrors the two-way dispatch in `[async-lift]`. In
-    // the state-machine path we recover the same state pointer from
-    // the task-local context slot, hand it to `Sm.step` along with
-    // the event triple, and dispatch the returned `abi.Step(R)`. In
-    // the eager / `async_cleanup` path we run any scheduled cleanup;
-    // if that cleanup itself called `schedule(...)` to chain another
-    // step, `lift_outcome()` picks the new code, otherwise EXIT.
+    // The callback steps a state machine, or runs the cleanup a plain function scheduled, which may schedule another one.
     try w.writeAll("export fn ");
     try zigExportAsyncCallbackIdent(w, name);
     try w.writeAll("(_event0: i32, _event1: i32, _event2: i32) i32 {\n");
@@ -2770,44 +2813,28 @@ fn emitCabiExportAsync(w: *std.Io.Writer, r: *Resolver, name: []const u8, dispat
     try emitStepDispatch(w);
     try w.writeAll("    } else {\n");
     try w.writeAll("        _ = .{ _event0, _event1, _event2 };\n");
+    try w.writeAll("        const _owner = _abi.async_cleanup.owner();\n");
     try w.writeAll("        _ = _abi.async_cleanup.run();\n");
     try emitCleanupOutcomeEpilogue(w);
     try w.writeAll("    }\n}\n\n");
 
-    // Per-function stream/future intrinsics live in `[export]<iface>`.
-    // Their link_name suffix uses the bare WIT function name, not the
-    // <iface>#<func> form.
+    // The stream and future intrinsics of an export live in `[export]<iface>`, named after the bare function name.
     const namespace = try intrinsicsNameAlloc(r.gpa, name);
     defer r.gpa.free(namespace);
     try emitFuncStreamFutureIntrinsics(w, r, tr_module, tr_func, try r.names.claim(namespace), f);
 }
 
-/// Emit the tail that closes the eager branch of both `[async-lift]`
-/// and `[callback]`: return the CallbackCode chosen by
-/// `async_cleanup` (EXIT when nothing is scheduled, YIELD/WAIT to
-/// re-enter the callback otherwise). The task only counts as done —
-/// and may only release its share of the realloc arena — once it
-/// actually EXITs; wit-component rejects post-return clauses on
-/// async exports, so the inline exitTask stands in for the sync
-/// cabi_post hook.
+/// Closes the plain-function branch of `[async-lift]` and `[callback]` with the callback code `async_cleanup` picks.
+/// Async exports have no post-return hook, so the task ends here once that code is EXIT.
 fn emitCleanupOutcomeEpilogue(w: *std.Io.Writer) Error!void {
-    try w.writeAll("        const _outcome = _abi.async_cleanup.lift_outcome();\n");
-    try w.writeAll("        if (_outcome == 0) _realloc_state.exitTask();\n");
-    try w.writeAll("        return _outcome;\n");
+    try w.writeAll("        return _abi.async_cleanup.finishTask(_owner);\n");
 }
 
-/// Emit the `switch (_step) { .exit => …, .yield => …, .wait => … }`
-/// block that closes both the `[async-lift]` and the `[callback]`
-/// state-machine branch. `.exit` retires the task's share of the
-/// realloc arena, frees the state slot, and returns EXIT (0).
-/// `.yield` returns YIELD (1). `.wait` packs the waitable-set handle
-/// into WAIT(set) — 2 | (set << 4). `task.return` is decoupled from
-/// the variant: the user has already called the typed `taskReturn`
-/// thunk from inside start/step at the appropriate moment.
+/// Closes the state-machine branch of `[async-lift]` and `[callback]` by turning the returned `abi.Step` into a callback code.
+/// Freeing the state slot on `.exit` ends the task.
 fn emitStepDispatch(w: *std.Io.Writer) Error!void {
     try w.writeAll("        switch (_step) {\n");
     try w.writeAll("            .exit => {\n");
-    try w.writeAll("                _realloc_state.exitTask();\n");
     try w.writeAll("                _Slots.free();\n");
     try w.writeAll("                return 0;\n");
     try w.writeAll("            },\n");
@@ -2816,54 +2843,32 @@ fn emitStepDispatch(w: *std.Io.Writer) Error!void {
     try w.writeAll("        }\n");
 }
 
-/// Emit `<tr_ident>.*(<lowering of result_var>)`. Handles the three
-/// task.return-side cases:
-///   - no results            → `_task_return.*();`
-///   - single direct result  → `_task_return.*(<lowered _result>);`
-///   - indirect results      → stores fields into the retarea buffer
-///                              and calls `_task_return.*(@bitCast(@as(u32, @intCast(retarea))));`
-fn emitTaskReturnLowering(
-    w: *std.Io.Writer,
-    r: *Resolver,
-    gpa: Allocator,
-    f: wit.Func,
-    name: []const u8,
-    tr_ident: []const u8,
-    result_var: []const u8,
-    indirect_results: bool,
-) Error!void {
-    if (f.results.len == 0) {
-        try w.print("    {s}.*();\n", .{tr_ident});
-        return;
+/// Emits the `[task-return]` call that hands `result_var` to the host.
+fn emitTaskReturnLowering(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, name: []const u8, tr_ident: []const u8, result_var: []const u8, indirect_results: bool) Error!void {
+    var flat: std.ArrayList(CoreType) = .empty;
+    defer flat.deinit(r.gpa);
+    try flattenType(&flat, r.gpa, r, ty);
+    const ret_buf_name = try retareaNameAlloc(r.gpa, name);
+    defer r.gpa.free(ret_buf_name);
+
+    const lowers = lowersIntoMemory(r, ty);
+    if (lowers) try w.writeAll("    const _lowering = _abi.realloc_state.mark();\n");
+    var slots: usize = 0;
+    if (indirect_results) {
+        try emitStoreMem(w, r, ty, result_var, ret_buf_name, 0);
+    } else if (flat.items.len != 1) {
+        try emitLowerImportSlots(w, r, ty, result_var, &slots);
     }
-    if (f.results.len > 1) return Error.Unsupported;
-    const ty = f.results[0].ty;
-    if (!indirect_results) {
-        var flat_count: std.ArrayList(CoreType) = .empty;
-        defer flat_count.deinit(gpa);
-        try flattenType(&flat_count, gpa, r, ty);
-        if (flat_count.items.len == 1) {
-            try w.print("    {s}.*(", .{tr_ident});
-            try emitLowerDirect(w, r, ty, result_var);
-            try w.writeAll(");\n");
-            return;
-        }
-        var slot: usize = 0;
-        try emitLowerImportSlots(w, r, ty, result_var, &slot);
-        try w.print("    {s}.*(", .{tr_ident});
-        for (0..slot) |i| {
-            if (i != 0) try w.writeAll(", ");
-            try w.print("_p{d}", .{i});
-        }
-        try w.writeAll(");\n");
-        return;
+    if (lowers) try emitReleaseLoweredOnReturn(w, "    ");
+    try w.print("    {s}.*(", .{tr_ident});
+    if (indirect_results) {
+        try w.print("@bitCast(@as(u32, @intCast({s})))", .{ret_buf_name});
+    } else if (flat.items.len == 1) {
+        try emitLowerDirect(w, r, ty, result_var);
+    } else {
+        try emitCallArgs(w, slots, null);
     }
-    const ret_buf_name = try retareaNameAlloc(gpa, name);
-    defer gpa.free(ret_buf_name);
-    try emitStoreMem(w, r, ty, result_var, ret_buf_name, 0);
-    try w.print("    {s}.*(@bitCast(@as(u32, @intCast(", .{tr_ident});
-    try w.writeAll(ret_buf_name);
-    try w.writeAll("))));\n");
+    try w.writeAll(");\n");
 }
 
 fn zigExportAsyncLiftIdent(w: *std.Io.Writer, name: []const u8) Error!void {
@@ -2962,12 +2967,8 @@ fn zigSanitizeIdent(w: *std.Io.Writer, s: []const u8) Error!void {
     };
 }
 
-/// Whether a stream/future payload's generated Zig representation is
-/// bit-identical to its canonical-ABI element layout. Only then can the
-/// typed `read`/`write` intrinsic wrappers pass `&T` straight to the
-/// canon built-in; everything else (strings, lists, records, variants
-/// with payloads — Zig's automatic struct layout is unspecified) has to
-/// go through `readRaw`/`writeRaw` + `lift`/`lower`.
+/// Whether a stream or future payload has the same layout in Zig as in the canonical ABI, so the typed helpers can copy it as is.
+/// Strings, lists, records and variants with payloads have to go through the raw helpers with `lift` and `lower` instead.
 fn isScalarPayload(r: *Resolver, maybe_p: ?wit.TypeRef) bool {
     const p = maybe_p orelse return true;
     return switch (p.kind) {
@@ -2987,23 +2988,13 @@ fn isScalarPayload(r: *Resolver, maybe_p: ?wit.TypeRef) bool {
     };
 }
 
-/// Emit per-function stream/future canonical-ABI intrinsics for an
-/// async function. Each occurrence at index `i` of payload type `T`
-/// produces a Zig namespace exposing typed Zig wrappers around the
-/// canonical `[stream-new-<i>]<fn>` / `[stream-read-<i>]<fn>` etc.
-/// externs, with the correct host-import module (`<iface>` for an
-/// imported function, `[export]<iface>` for an exported function).
+/// Emits `<namespace>`, with one struct of typed helpers over the `[stream-new-<i>]<fn>`, `[stream-read-<i>]<fn>`, ... built-ins for each stream or future in the function's signature.
 fn emitFuncStreamFutureIntrinsics(
     w: *std.Io.Writer,
     r: *Resolver,
-    /// The "module name" wit-component uses for the canon imports
-    /// associated with this function. For an exported function, this
-    /// is `[export]<iface>` (or `[export]$root`); for an imported
-    /// function it's `<iface>` (or `$root`).
+    /// Where wit-component looks for the built-ins: `<iface>` or `$root` for an import, `[export]<iface>` or `[export]$root` for an export.
     module: []const u8,
-    /// The WIT function name (NOT the qualified `<iface>#<fn>` form
-    /// — wit-component's intrinsic name uses the bare WIT function
-    /// name as the suffix on each link_name).
+    /// The bare WIT function name, not `<iface>#<fn>`.
     wit_func_name: []const u8,
     /// Name of the `intrinsics_*` struct, unique in its scope.
     namespace: []const u8,
@@ -3030,13 +3021,10 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
     const saved_scope = r.type_scope;
     r.type_scope = o.type_scope;
     defer r.type_scope = saved_scope;
-    const verb = switch (o.kind) {
-        .stream => "stream",
-        .future => "future",
-    };
+    const verb = @tagName(o.kind);
+    const handle_ty = if (o.kind == .stream) "Stream" else "Future";
     try w.print("    pub const {s}{d} = struct {{\n", .{ verb, o.index });
 
-    // Payload Zig type alias.
     try w.writeAll("        pub const T = ");
     if (o.payload) |p| {
         try emitTypeRef(w, r, p);
@@ -3045,89 +3033,55 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
     }
     try w.writeAll(";\n\n");
 
-    // [<verb>-new-<i>]<func> : () -> i64    (lo=readable, hi=writable)
+    const copy_params = if (o.kind == .stream) "handle: u32, ptr: u32, n: u32" else "handle: u32, ptr: u32";
+    const ops = [_]struct { []const u8, []const u8 }{
+        .{ "read", copy_params },
+        .{ "write", copy_params },
+        .{ "cancel-read", "handle: u32" },
+        .{ "cancel-write", "handle: u32" },
+    };
     try w.print("        extern \"{s}\" fn @\"[{s}-new-{d}]{s}\"() callconv(.c) i64;\n", .{ module, verb, o.index, wit_func_name });
-    // [<verb>-read-<i>]<func> (blocking)
-    if (o.kind == .stream) {
-        try w.print("        extern \"{s}\" fn @\"[{s}-read-{d}]{s}\"(handle: u32, ptr: u32, n: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-        try w.print("        extern \"{s}\" fn @\"[{s}-write-{d}]{s}\"(handle: u32, ptr: u32, n: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-        try w.print("        extern \"{s}\" fn @\"[async-lower][{s}-read-{d}]{s}\"(handle: u32, ptr: u32, n: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-        try w.print("        extern \"{s}\" fn @\"[async-lower][{s}-write-{d}]{s}\"(handle: u32, ptr: u32, n: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-    } else {
-        try w.print("        extern \"{s}\" fn @\"[{s}-read-{d}]{s}\"(handle: u32, ptr: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-        try w.print("        extern \"{s}\" fn @\"[{s}-write-{d}]{s}\"(handle: u32, ptr: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-        try w.print("        extern \"{s}\" fn @\"[async-lower][{s}-read-{d}]{s}\"(handle: u32, ptr: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-        try w.print("        extern \"{s}\" fn @\"[async-lower][{s}-write-{d}]{s}\"(handle: u32, ptr: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
+    for ([_][]const u8{ "", "[async-lower]" }) |prefix| {
+        for (ops) |op| {
+            try w.print("        extern \"{s}\" fn @\"{s}[{s}-{s}-{d}]{s}\"({s}) callconv(.c) u32;\n", .{ module, prefix, verb, op[0], o.index, wit_func_name, op[1] });
+        }
     }
-    try w.print("        extern \"{s}\" fn @\"[{s}-cancel-read-{d}]{s}\"(handle: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
-    try w.print("        extern \"{s}\" fn @\"[{s}-cancel-write-{d}]{s}\"(handle: u32) callconv(.c) u32;\n", .{ module, verb, o.index, wit_func_name });
     try w.print("        extern \"{s}\" fn @\"[{s}-drop-readable-{d}]{s}\"(handle: u32) callconv(.c) void;\n", .{ module, verb, o.index, wit_func_name });
-    try w.print("        extern \"{s}\" fn @\"[{s}-drop-writable-{d}]{s}\"(handle: u32) callconv(.c) void;\n", .{ module, verb, o.index, wit_func_name });
-    try w.writeAll("\n");
+    try w.print("        extern \"{s}\" fn @\"[{s}-drop-writable-{d}]{s}\"(handle: u32) callconv(.c) void;\n\n", .{ module, verb, o.index, wit_func_name });
 
-    // Typed wrappers.
-    try w.writeAll("        pub const Ends = struct { readable: _abi.");
-    try w.writeAll(if (o.kind == .stream) "Stream" else "Future");
-    try w.writeAll(", writable: _abi.");
-    try w.writeAll(if (o.kind == .stream) "Stream" else "Future");
-    try w.writeAll(" };\n\n");
-
-    try w.print("        pub fn new() Ends {{\n", .{});
+    try w.print("        pub const Ends = struct {{ readable: _abi.{s}, writable: _abi.{s} }};\n\n", .{ handle_ty, handle_ty });
+    try w.writeAll("        pub fn new() Ends {\n");
     try w.print("            const _packed: u64 = @bitCast(@\"[{s}-new-{d}]{s}\"());\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("            const _ends = _abi.StreamEndsI64.unpack(_packed);\n");
     try w.writeAll("            return .{ .readable = @enumFromInt(_ends.readable), .writable = @enumFromInt(_ends.writable) };\n");
     try w.writeAll("        }\n\n");
 
-    // Typed read/write pass `&T` straight to the canon built-in, which
-    // is only layout-correct when the payload's Zig representation is
-    // bit-identical to its canonical element layout. Pointer-carrying
-    // and aggregate payloads only get the raw + lift/lower surface, so
-    // a layout mismatch is a missing-method compile error instead of
-    // silent memory corruption.
+    // The typed helpers hand the payload's own memory to the copy, which is only right when its Zig layout is the canonical one.
+    // Other payloads only get the raw helpers with `lift` and `lower`, so a mismatch is a compile error rather than corrupted memory.
     if (isScalarPayload(r, o.payload)) {
-        if (o.kind == .stream) {
-            // read/write take element-count, NOT byte-count (per spec).
-            try w.print("        pub fn read(_handle: _abi.Stream, _buf: []T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[stream-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-
-            try w.print("        pub fn write(_handle: _abi.Stream, _buf: []const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[stream-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-
-            try w.print("        pub fn readAsync(_handle: _abi.Stream, _buf: []T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][stream-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-
-            try w.print("        pub fn writeAsync(_handle: _abi.Stream, _buf: []const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][stream-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_buf.ptr)), @intCast(_buf.len)));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-        } else {
-            try w.print("        pub fn read(_handle: _abi.Future, _dst: *T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[future-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_dst))));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-
-            try w.print("        pub fn write(_handle: _abi.Future, _value: *const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[future-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_value))));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-
-            try w.print("        pub fn readAsync(_handle: _abi.Future, _dst: *T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][future-read-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_dst))));\n", .{ o.index, wit_func_name });
-            try w.writeAll("        }\n\n");
-
-            try w.print("        pub fn writeAsync(_handle: _abi.Future, _value: *const T) _abi.CopyOutcome {{\n", .{});
-            try w.print("            return _abi.CopyOutcome.unpack(@\"[async-lower][future-write-{d}]{s}\"(@intFromEnum(_handle), @intCast(@intFromPtr(_value))));\n", .{ o.index, wit_func_name });
+        const typed_variants = [_]struct { []const u8, []const u8, []const u8 }{
+            .{ "read", "readRaw", "" },
+            .{ "write", "writeRaw", "const " },
+            .{ "readAsync", "readRawAsync", "" },
+            .{ "writeAsync", "writeRawAsync", "const " },
+        };
+        for (typed_variants) |v| {
+            if (o.kind == .stream) {
+                try w.print("        pub fn {s}(_handle: _abi.Stream, _buf: []{s}T) _abi.CopyOutcome {{\n", .{ v[0], v[2] });
+                try w.print("            return {s}(_handle, @intFromPtr(_buf.ptr), @intCast(_buf.len));\n", .{v[1]});
+            } else {
+                try w.print("        pub fn {s}(_handle: _abi.Future, _value: *{s}T) _abi.CopyOutcome {{\n", .{ v[0], v[2] });
+                try w.print("            return {s}(_handle, @intFromPtr(_value));\n", .{v[1]});
+            }
             try w.writeAll("        }\n\n");
         }
     }
 
-    // Raw-pointer variants: read into a `[elem_size]u8 align(elem_align)`
-    // buffer and `lift`, or `lower` into one and write. This is the only
-    // correct path for payloads whose canonical element layout differs
-    // from their Zig layout (strings, records, variants with payloads).
-    const handle_ty = if (o.kind == .stream) "Stream" else "Future";
+    // The raw helpers copy elements in their canonical layout, which `lift` and `lower` convert.
+    // Stream copies are counted in elements, and cut to `max_copy_len`.
+    // An empty copy passes address 0, since the canonical ABI checks the bounds and alignment of even an empty buffer.
     const n_param = if (o.kind == .stream) ", _n: u32" else "";
-    const n_arg = if (o.kind == .stream) ", _n" else "";
+    const copy_args = if (o.kind == .stream) "@intFromEnum(_handle), @as(u32, @intCast(if (_n == 0) 0 else _ptr)), @min(_n, _abi.max_copy_len)" else "@intFromEnum(_handle), @as(u32, @intCast(_ptr))";
     const raw_variants = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "readRaw", "read", "" },
         .{ "writeRaw", "write", "" },
@@ -3136,7 +3090,7 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
     };
     for (raw_variants) |v| {
         try w.print("        pub fn {s}(_handle: _abi.{s}, _ptr: usize{s}) _abi.CopyOutcome {{\n", .{ v[0], handle_ty, n_param });
-        try w.print("            return _abi.CopyOutcome.unpack(@\"{s}[{s}-{s}-{d}]{s}\"(@intFromEnum(_handle), @intCast(_ptr){s}));\n", .{ v[2], verb, v[1], o.index, wit_func_name, n_arg });
+        try emitCopyBuiltinCall(w, v[2], verb, v[1], o.index, wit_func_name, copy_args);
         try w.writeAll("        }\n\n");
     }
 
@@ -3145,6 +3099,7 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
         try w.print("        pub const elem_size: u32 = {d};\n", .{l.size});
         try w.print("        pub const elem_align: u32 = {d};\n\n", .{l.@"align"});
 
+        try w.writeAll("        /// Lists inside the element are converted in place, so lift each element only once.\n");
         try w.writeAll("        pub fn lift(_base: usize) T {\n");
         try w.writeAll("            return ");
         try emitLoadMem(w, r, p, "_base", 0, "T");
@@ -3156,30 +3111,60 @@ fn emitOnePayloadIntrinsicSet(w: *std.Io.Writer, r: *Resolver, module: []const u
         try w.writeAll("        }\n\n");
     }
 
-    try w.print("        pub fn cancelRead(_handle: _abi.{s}) _abi.CopyOutcome {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
-    try w.print("            return _abi.CopyOutcome.unpack(@\"[{s}-cancel-read-{d}]{s}\"(@intFromEnum(_handle)));\n", .{ verb, o.index, wit_func_name });
-    try w.writeAll("        }\n\n");
+    const cancel_variants = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "cancelRead", "cancel-read", "" },
+        .{ "cancelReadAsync", "cancel-read", "[async-lower]" },
+        .{ "cancelWrite", "cancel-write", "" },
+        .{ "cancelWriteAsync", "cancel-write", "[async-lower]" },
+    };
+    for (cancel_variants) |v| {
+        try w.print("        pub fn {s}(_handle: _abi.{s}) _abi.CopyOutcome {{\n", .{ v[0], handle_ty });
+        try emitCopyBuiltinCall(w, v[2], verb, v[1], o.index, wit_func_name, "@intFromEnum(_handle)");
+        try w.writeAll("        }\n\n");
+    }
 
-    try w.print("        pub fn cancelWrite(_handle: _abi.{s}) _abi.CopyOutcome {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
-    try w.print("            return _abi.CopyOutcome.unpack(@\"[{s}-cancel-write-{d}]{s}\"(@intFromEnum(_handle)));\n", .{ verb, o.index, wit_func_name });
-    try w.writeAll("        }\n\n");
-
-    try w.print("        pub fn dropReadable(_handle: _abi.{s}) void {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
+    try w.print("        pub fn dropReadable(_handle: _abi.{s}) void {{\n", .{handle_ty});
     try w.print("            @\"[{s}-drop-readable-{d}]{s}\"(@intFromEnum(_handle));\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("        }\n\n");
-
-    try w.print("        pub fn dropWritable(_handle: _abi.{s}) void {{\n", .{if (o.kind == .stream) "Stream" else "Future"});
+    try w.print("        pub fn dropWritable(_handle: _abi.{s}) void {{\n", .{handle_ty});
     try w.print("            @\"[{s}-drop-writable-{d}]{s}\"(@intFromEnum(_handle));\n", .{ verb, o.index, wit_func_name });
     try w.writeAll("        }\n");
     try w.writeAll("    };\n\n");
 }
 
-/// Emit the per-export `_retarea_<name>` (when indirect-result) and
-/// `cabi_post_<name>` epilogue used by both top-level and resource-
-/// method exports. wit-component looks up the post-return by this exact
-/// name and calls it after the host has consumed the return value, so
-/// we must emit it for every export (otherwise strings/lists allocated
-/// via cabi_realloc leak between calls).
+/// Emits the `return` of a copy or cancel helper.
+/// The blocking built-ins may switch threads, so they go through `abi.call`, while the `[async-lower]` ones never block.
+fn emitCopyBuiltinCall(w: *std.Io.Writer, prefix: []const u8, verb: []const u8, op: []const u8, index: u32, wit_func_name: []const u8, args: []const u8) Error!void {
+    if (prefix.len == 0) {
+        try w.print("            return _abi.CopyOutcome.unpack(_abi.call(@\"[{s}-{s}-{d}]{s}\", .{{ {s} }}));\n", .{ verb, op, index, wit_func_name, args });
+    } else {
+        try w.print("            return _abi.CopyOutcome.unpack(@\"{s}[{s}-{s}-{d}]{s}\"({s}));\n", .{ prefix, verb, op, index, wit_func_name, args });
+    }
+}
+
+/// What a sync export's post-return hook frees besides ending the task.
+const PostReturnFrees = struct {
+    /// The memory behind the lifted arguments, adopted into `_owner_<name>`.
+    args: bool,
+    /// Copies of lists the result lowering made, spanned by `_lowered_<name>`.
+    lowered_result: bool,
+};
+
+/// Lowers a sync export's result into its return area, recording the copies of lists it makes so post-return can free them.
+fn emitStoreResult(w: *std.Io.Writer, r: *Resolver, ty: wit.TypeRef, ret_buf: []const u8, name: []const u8) Error!bool {
+    const lowers = lowersIntoMemory(r, ty);
+    if (lowers) try w.writeAll("    const _lowering = _abi.realloc_state.mark();\n");
+    try emitStoreMem(w, r, ty, "_result", ret_buf, 0);
+    if (lowers) {
+        try w.writeAll("    ");
+        try emitExportScopedIdent(w, "_lowered_", name);
+        try w.writeAll(" = _abi.realloc_state.spanSince(_lowering);\n");
+    }
+    return lowers;
+}
+
+/// Emits the return area of a sync export, if it needs one, and its `cabi_post_<name>` hook.
+/// The host calls the hook once it has read the results, and every export gets one because that is where its task ends.
 fn emitRetareaAndPostReturn(
     w: *std.Io.Writer,
     r: *Resolver,
@@ -3187,16 +3172,28 @@ fn emitRetareaAndPostReturn(
     results: []const wit.Param,
     indirect_results: bool,
     flat_results: []const CoreType,
+    frees: PostReturnFrees,
 ) Error!void {
+    // The results may point into the arguments, and the host reads them after the export returns, so both go here.
+    if (frees.args) {
+        try w.writeAll("var ");
+        try emitExportScopedIdent(w, "_owner_", name);
+        try w.writeAll(": _abi.Realloc.Owner = .none;\n");
+    }
+    if (frees.lowered_result) {
+        try w.writeAll("var ");
+        try emitExportScopedIdent(w, "_lowered_", name);
+        try w.writeAll(": _abi.Realloc.Span = .{};\n");
+    }
     if (indirect_results) {
         const l = try layoutOf(r, results[0].ty);
         try w.writeAll("var ");
-        try emitRetareaIdent(w, name);
+        try emitExportScopedIdent(w, "_retarea_", name);
         try w.print(": [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
     }
 
     try w.writeAll("export fn ");
-    try emitPostReturnIdent(w, name);
+    try emitExportScopedIdent(w, "cabi_post_", name);
     try w.writeAll("(");
     if (indirect_results) {
         try w.writeAll("_ptr: i32");
@@ -3206,7 +3203,11 @@ fn emitRetareaAndPostReturn(
     try w.writeAll(") void {\n");
     if (indirect_results) try w.writeAll("    _ = _ptr;\n");
     if (!indirect_results and flat_results.len == 1) try w.writeAll("    _ = _r;\n");
-    try w.writeAll("    _realloc_state.exitTask();\n}\n\n");
+    try w.writeAll("    _realloc_state.endTask(");
+    if (frees.args) try emitExportScopedIdent(w, "_owner_", name) else try w.writeAll(".none");
+    try w.writeAll(", ");
+    if (frees.lowered_result) try emitExportScopedIdent(w, "_lowered_", name) else try w.writeAll(".{}");
+    try w.writeAll(");\n}\n\n");
 }
 
 fn retareaNameAlloc(gpa: Allocator, fn_name: []const u8) Allocator.Error![]u8 {
@@ -3224,19 +3225,12 @@ fn nameNeedsEscape(name: []const u8) bool {
     return false;
 }
 
-fn emitRetareaIdent(w: *std.Io.Writer, name: []const u8) Error!void {
+/// Writes `<prefix><name>`, quoted when the export name isn't a plain identifier.
+fn emitExportScopedIdent(w: *std.Io.Writer, prefix: []const u8, name: []const u8) Error!void {
     if (nameNeedsEscape(name)) {
-        try w.print("@\"_retarea_{s}\"", .{name});
+        try w.print("@\"{s}{s}\"", .{ prefix, name });
     } else {
-        try w.print("_retarea_{s}", .{name});
-    }
-}
-
-fn emitPostReturnIdent(w: *std.Io.Writer, name: []const u8) Error!void {
-    if (nameNeedsEscape(name)) {
-        try w.print("@\"cabi_post_{s}\"", .{name});
-    } else {
-        try w.print("cabi_post_{s}", .{name});
+        try w.print("{s}{s}", .{ prefix, name });
     }
 }
 
@@ -3359,7 +3353,7 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
     // Imported interfaces are emitted as file-scope structs so that
     // cross-interface references can use the `<iface>.<type>` path.
     // Loose (world-level) function imports stay inside `pub const
-    // imports = struct {…};` for ergonomics.
+    // imports = struct {...};` for ergonomics.
     var world_level_func_imports: bool = false;
     // Struct prefixes emitted so far, so the export pass knows which
     // types-only structs are still missing. Owned strings.
@@ -3422,8 +3416,7 @@ pub fn generateWorld(gpa: Allocator, pkg: wit.Package, world: wit.World, opts: O
         \\/// in the root source file.
         \\const _exports = @import("root").wit_exports;
         \\
-        \\/// Backing arena for `cabi_realloc`.
-        \\var _realloc_state: _abi.Realloc = .init(_std.heap.wasm_allocator);
+        \\const _realloc_state = &_abi.realloc_state;
         \\
         \\export fn cabi_realloc(_old_ptr: ?*anyopaque, _old_size: usize, _alignment: u32, _new_size: usize) ?*anyopaque {
         \\    return _realloc_state.realloc(_old_ptr, _old_size, _alignment, _new_size);
@@ -3643,9 +3636,7 @@ fn registerIfaceUses(resolver: *Resolver, root: *const wit.Package, ctx: *const 
 }
 
 fn emitResourceImports(w: *std.Io.Writer, r: *Resolver, wasm_iface: []const u8, res_name: []const u8, members: []const wit.ResourceMember) Error!void {
-    // Nested namespace for each resource: `pub const <resource> = struct { ... };`
-    // inside the iface struct. Resource type lives at `<iface>.types.<resource>`;
-    // the methods sub-struct lives at `<iface>.<resource>` — different paths.
+    // The methods go in `<iface>.<resource>`, while the handle type itself is `<iface>.types.<resource>`.
     try w.writeAll("    pub const ");
     try zigIdent(w, res_name);
     try w.writeAll(" = struct {\n");
@@ -3658,7 +3649,7 @@ fn emitResourceImports(w: *std.Io.Writer, r: *Resolver, wasm_iface: []const u8, 
         try w.writeAll("});\n");
         try w.writeAll("        pub fn drop(_self: ");
         try emitIfaceTypePath(w, res_name);
-        try w.writeAll(") void { _drop.*(@bitCast(@intFromEnum(_self))); }\n");
+        try w.writeAll(") void { _abi.call(_drop, .{@as(i32, @bitCast(@intFromEnum(_self)))}); }\n");
     }
 
     const has_constructor = for (members) |m| {
@@ -3687,7 +3678,12 @@ fn emitResourceImports(w: *std.Io.Writer, r: *Resolver, wasm_iface: []const u8, 
         const ns_base = if (m.kind == .constructor) "constructor" else m.func.name;
         const namespace = try intrinsicsNameAlloc(r.gpa, ns_base);
         defer r.gpa.free(namespace);
-        try emitFuncStreamFutureIntrinsics(w, r, wasm_iface, wasm_member_name, namespace, m.func);
+        if (m.func.is_async and m.kind != .constructor) {
+            // The plain wrapper above stays sync-lowered, and only `Call` goes through `[async-lower]`.
+            try emitAsyncCallNamespace(w, r, wasm_iface, wasm_member_name, namespace, m.func, if (m.kind == .method) res_name else null);
+        } else {
+            try emitFuncStreamFutureIntrinsics(w, r, wasm_iface, wasm_member_name, namespace, m.func);
+        }
     }
     try w.writeAll("    };\n");
 }
@@ -3703,15 +3699,11 @@ fn emitResourceMemberImport(
 ) Error!void {
     const f = m.func;
     if (f.results.len > 1) return Error.Unsupported;
-    const gpa = std.heap.page_allocator;
-    const result_type = try functionReturnTypeAlloc(r.gpa, zig_fn_name);
-    defer r.gpa.free(result_type);
-
-    var flat_params: std.ArrayList(CoreType) = .empty;
-    defer flat_params.deinit(gpa);
-    if (m.kind == .method) try flat_params.append(gpa, .i32);
-    for (f.params) |p| try flattenType(&flat_params, gpa, r, p.ty);
-
+    const gpa = r.gpa;
+    const result_type = try functionReturnTypeAlloc(gpa, zig_fn_name);
+    defer gpa.free(result_type);
+    var core = try CoreParams.init(r, f.params, m.kind == .method, max_flat_params);
+    defer core.deinit(gpa);
     var flat_results: std.ArrayList(CoreType) = .empty;
     defer flat_results.deinit(gpa);
     if (m.kind == .constructor) {
@@ -3720,30 +3712,9 @@ fn emitResourceMemberImport(
         try flattenType(&flat_results, gpa, r, f.results[0].ty);
     }
     const indirect_results = flat_results.items.len > 1;
-    const indirect_params = flat_params.items.len > 16;
 
-    try w.writeAll("            const _import_");
-    try zigIdentPart(w, zig_fn_name);
-    try w.writeAll(" = @extern(*const fn (");
-    if (indirect_params) {
-        try w.writeAll("i32");
-    } else {
-        for (flat_params.items, 0..) |t, i| {
-            if (i != 0) try w.writeAll(", ");
-            try w.writeAll(t.zigName());
-        }
-    }
-    if (indirect_results) {
-        if (indirect_params or flat_params.items.len != 0) try w.writeAll(", ");
-        try w.writeAll("i32");
-    }
-    try w.writeAll(") callconv(.c) ");
-    if (indirect_results or flat_results.items.len == 0) {
-        try w.writeAll("void");
-    } else {
-        try w.writeAll(flat_results.items[0].zigName());
-    }
-    try w.print(", .{{ .name = \"{s}\", .library_name = \"{s}\" }});\n", .{ wasm_member_name, wasm_iface });
+    const ret = if (flat_results.items.len == 1) flat_results.items[0].zigName() else "void";
+    try emitImportExtern(w, "            ", zig_fn_name, core, indirect_results, ret, wasm_iface, wasm_member_name);
 
     try emitDocs(w, m.docs, "        ");
     try w.writeAll("        pub fn ");
@@ -3769,75 +3740,31 @@ fn emitResourceMemberImport(
         try emitTypeRef(w, r, f.results[0].ty);
     }
     try w.writeAll(" {\n");
-
-    var arg_idx: usize = 0;
-    if (indirect_params) {
-        const self_slot: Layout = if (m.kind == .method)
-            .{ .size = 4, .@"align" = 4 }
-        else
-            .{ .size = 0, .@"align" = 1 };
-        const l = try jointLayoutWithLeading(r, self_slot, f.params);
-        try w.print("                var _argsarea: [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
-        try w.writeAll("                const _args_base: usize = @intFromPtr(&_argsarea);\n");
-        var offset: u32 = 0;
-        if (m.kind == .method) {
-            try w.writeAll("                @as(*i32, @ptrFromInt(_args_base + 0)).* = @bitCast(@intFromEnum(_self));\n");
-            offset = 4;
-        }
-        for (f.params) |p| {
-            const pl = try layoutOf(r, p.ty);
-            offset = alignTo(offset, pl.@"align");
-            const expr_buf = try paramNameAlloc(gpa, p.name);
-            defer gpa.free(expr_buf);
-            try emitStoreMem(w, r, p.ty, expr_buf, "_args_base", offset);
-            offset += pl.size;
-        }
-        try w.writeAll("                const _p0: i32 = @bitCast(@as(u32, @intCast(_args_base)));\n");
-        arg_idx = 1;
-    } else {
-        if (m.kind == .method) {
-            try w.writeAll("                const _p0: i32 = @bitCast(@intFromEnum(_self));\n");
-            arg_idx = 1;
-        }
-        for (f.params) |p| {
-            const expr_buf = try paramNameAlloc(gpa, p.name);
-            defer gpa.free(expr_buf);
-            try emitLowerImportSlots(w, r, p.ty, expr_buf, &arg_idx);
-        }
-    }
-
     if (indirect_results) {
         const l = try layoutOf(r, f.results[0].ty);
         try w.print("                var _retarea: [{d}]u8 align({d}) = undefined;\n", .{ l.size, l.@"align" });
     }
+    const argc = try emitLowerArgs(w, r, "                ", f.params, core, .sync);
     try w.writeAll("                ");
     if (m.kind == .constructor) {
         try w.writeAll("const _r = ");
-    } else if (!indirect_results and flat_results.items.len == 1) {
+    } else if (flat_results.items.len == 1) {
         try w.writeAll("const _f0 = ");
     }
-    try w.writeAll("_import_");
+    try w.writeAll("_abi.call(_import_");
     try zigIdentPart(w, zig_fn_name);
-    try w.writeAll(".*(");
-    var k: usize = 0;
-    while (k < arg_idx) : (k += 1) {
-        if (k != 0) try w.writeAll(", ");
-        try w.print("_p{d}", .{k});
-    }
-    if (indirect_results) {
-        if (arg_idx != 0) try w.writeAll(", ");
-        try w.writeAll("@bitCast(@as(u32, @intCast(@intFromPtr(&_retarea))))");
-    }
-    try w.writeAll(");\n");
+    try w.writeAll(", .{");
+    try emitCallArgs(w, argc, if (indirect_results) "_retarea" else null);
+    try w.writeAll("});\n");
 
     if (m.kind == .constructor) {
         try w.writeAll("                return @enumFromInt(@as(u32, @bitCast(_r)));\n");
-    } else if (f.results.len == 1 and !indirect_results) {
+    } else if (flat_results.items.len == 1) {
         var slot: usize = 0;
         try w.writeAll("                return ");
         try emitLiftFlat(w, r, f.results[0].ty, flat_results.items, &slot, result_type);
         try w.writeAll(";\n");
-    } else if (indirect_results and f.results.len == 1) {
+    } else if (indirect_results) {
         try w.writeAll("                const _base: usize = @intFromPtr(&_retarea);\n");
         try w.writeAll("                return ");
         try emitLoadMem(w, r, f.results[0].ty, "_base", 0, result_type);
@@ -4035,7 +3962,7 @@ const IncludeExpander = struct {
     root: *const wit.Package,
     /// Members of each world already expanded, before the includer's renames.
     /// Null while the world is still being expanded.
-    expanded: std.AutoHashMapUnmanaged(*const wit.World, ?WorldMembers) = .empty,
+    expanded: std.hash_map.Auto(*const wit.World, ?WorldMembers) = .empty,
 
     fn expand(self: *IncludeExpander, pkg: *const wit.Package, world: *const wit.World) Error!WorldMembers {
         const slot = try self.expanded.getOrPut(self.arena, world);
@@ -4079,8 +4006,8 @@ const IncludeExpander = struct {
     /// World-level types and `use` items count as imports here.
     /// Doing this at every level keeps repeated includes from piling up copies.
     fn merge(self: *IncludeExpander, externs: []WorldExtern, scope: []const WorldScopeItem) Error!WorldMembers {
-        var unnamed: std.AutoHashMapUnmanaged(struct { wit.ExternKind, *const wit.Interface }, void) = .empty;
-        var names: std.EnumArray(wit.ExternKind, std.StringHashMapUnmanaged(void)) = .initFill(.empty);
+        var unnamed: std.hash_map.Auto(struct { wit.ExternKind, *const wit.Interface }, void) = .empty;
+        var names: std.EnumArray(wit.ExternKind, std.hash_map.String(void)) = .initFill(.empty);
         for (scope) |item| {
             if ((try names.getPtr(.import).getOrPut(self.arena, item.name())).found_existing) return Error.DuplicateName;
         }
@@ -4211,18 +4138,18 @@ const Names = struct {
     file: NameSet = .{},
     exports: NameSet = .{},
     /// Namespace of each interface the world uses, in file order.
-    interfaces: std.AutoArrayHashMapUnmanaged(*const wit.Interface, Namespace) = .empty,
+    interfaces: std.array_hash_map.Auto(*const wit.Interface, Namespace) = .empty,
     /// Zig names of world-level types and `use` items, by WIT name.
-    world_types: std.StringHashMapUnmanaged([]const u8) = .empty,
+    world_types: std.hash_map.String([]const u8) = .empty,
     /// Names of the `_result` and parameter aliases of exported functions.
-    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    aliases: std.hash_map.String([]const u8) = .empty,
     /// Name of the struct holding world-level function imports.
     imports: []const u8 = "imports",
 
     const Namespace = struct { pkg: *const wit.Package, name: []const u8 };
 
     const NameSet = struct {
-        taken: std.StringHashMapUnmanaged(void) = .empty,
+        taken: std.hash_map.String(void) = .empty,
 
         fn claim(self: *NameSet, arena: Allocator, natural: []const u8) Allocator.Error![]const u8 {
             var name = natural;
@@ -4264,7 +4191,7 @@ const Names = struct {
         }
         if (func_imports) self.imports = try self.claim("imports");
 
-        var used: std.AutoHashMapUnmanaged(*const wit.Interface, void) = .empty;
+        var used: std.hash_map.Auto(*const wit.Interface, void) = .empty;
         for (flat.used) |lookup| try used.put(self.arena, lookup.iface, {});
         for (root.interfaces) |*i| {
             if (used.contains(i)) try self.addInterface(root, i);
@@ -4365,41 +4292,36 @@ fn emitAliasName(w: *std.Io.Writer, r: *Resolver, fn_prefix: []const u8, part: A
 
 /// Emit the per-resource exports the canonical ABI expects:
 ///
-///   * `<iface>#[constructor]<res>`  → returns an i32 rep
-///   * `<iface>#[method]<res>.<m>`   → takes rep as first param
-///   * `<iface>#[static]<res>.<m>`   → no implicit rep
-///   * `<iface>#[dtor]<res>`         → called when an owned handle is dropped
+///   * `<iface>#[constructor]<res>`  -> returns an i32 rep
+///   * `<iface>#[method]<res>.<m>`   -> takes rep as first param
+///   * `<iface>#[static]<res>.<m>`   -> no implicit rep
+///   * `<iface>#[dtor]<res>`         -> called when an owned handle is dropped
 ///
 /// The user implements each as `wit_exports.<iface>.<res>.<m>(...)`.
 /// The rep is whatever the constructor returns (commonly a `*T`),
 /// reinterpreted as an i32 on the way out.
 fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const u8, wasm_iface: []const u8, res_name: []const u8, members: []const wit.ResourceMember) Error!void {
     const iface_name = iface_zig_name;
-    const gpa_top = std.heap.page_allocator;
+    const gpa = r.gpa;
 
-    // Declare the canonical-ABI handle-table helpers as imports from
-    // the matching `[export]<iface>` module. The constructor calls
-    // `[resource-new]<T>(rep)` to register a new handle; the dtor is
-    // wired by wit-component from the `[dtor]<res>` export emitted
-    // below and so does not need an `@extern` import here.
+    // The constructor gets its handles from `[resource-new]`, and the `[dtor]` export below needs no import.
     {
-        const lib = try std.fmt.allocPrint(gpa_top, "[export]{s}", .{wasm_iface});
-        defer gpa_top.free(lib);
-        const new_name = try std.fmt.allocPrint(gpa_top, "[resource-new]{s}", .{res_name});
-        defer gpa_top.free(new_name);
+        const lib = try std.fmt.allocPrint(gpa, "[export]{s}", .{wasm_iface});
+        defer gpa.free(lib);
+        const new_name = try std.fmt.allocPrint(gpa, "[resource-new]{s}", .{res_name});
+        defer gpa.free(new_name);
         try w.print("const @\"_resource_new_{s}#{s}\"", .{ wasm_iface, res_name });
         try w.writeAll(" = @extern(*const fn (i32) callconv(.c) i32, .{");
         try w.print(" .name = \"{s}\", .library_name = \"{s}\" ", .{ new_name, lib });
         try w.writeAll("});\n");
     }
 
-    const gpa = std.heap.page_allocator;
     for (members) |m| {
         const f = m.func;
         if (f.results.len > 1) return Error.Unsupported;
         var flat_params: std.ArrayList(CoreType) = .empty;
         defer flat_params.deinit(gpa);
-        if (m.kind == .method) try flat_params.append(gpa, .i32); // self rep
+        if (m.kind == .method) try flat_params.append(gpa, .i32);
         for (f.params) |p| try flattenType(&flat_params, gpa, r, p.ty);
 
         var flat_results: std.ArrayList(CoreType) = .empty;
@@ -4416,7 +4338,6 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
             .static => "[static]",
         };
 
-        // Build the canonical export name.
         var name_buf: std.ArrayList(u8) = .empty;
         defer name_buf.deinit(gpa);
         try name_buf.appendSlice(gpa, wasm_iface);
@@ -4433,7 +4354,7 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
         try zigExportIdent(w, wasm_name);
         try w.writeAll("(");
         const indirect_results = flat_results.items.len > 1;
-        const indirect_params = flat_params.items.len > 16;
+        const indirect_params = flat_params.items.len > max_flat_params;
         if (indirect_params) {
             try w.writeAll("_args_ptr: i32");
         } else {
@@ -4485,6 +4406,19 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
                 try emitLiftedParam(w, r, null, p, .{ .flat = .{ .slots = flat_params.items, .slot = &slot } });
             }
         }
+        const owns = argsHoldMemory(r, f.params, indirect_params);
+        var lowers_result = false;
+        if (owns) {
+            if (m.kind == .constructor) {
+                try w.writeAll("    const _owner = ");
+            } else {
+                try w.writeAll("    ");
+                try emitExportScopedIdent(w, "_owner_", wasm_name);
+                try w.writeAll(" = ");
+            }
+            try emitAdoptArgs(w, f.params, indirect_params);
+            try w.writeAll(";\n");
+        }
 
         if (m.kind == .constructor) {
             try w.writeAll("    const _result = _exports.");
@@ -4498,12 +4432,11 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
             }
             try w.writeAll(");\n");
             try emitParamBorrowDrops(w, r, f.params);
-            // Constructors have no post-return hook and retain no arena data,
-            // so release the task here.
+            // A constructor returns a handle, which points at nothing the host still has to read, so the task ends here.
             try w.writeAll("    const _rep: i32 = @bitCast(@as(u32, @intCast(@intFromPtr(_result))));\n");
             try w.print("    const _handle = @\"_resource_new_{s}#{s}\"", .{ wasm_iface, res_name });
             try w.writeAll(".*(_rep);\n");
-            try w.writeAll("    _realloc_state.exitTask();\n");
+            try w.print("    _realloc_state.endTask({s}, .{{}});\n", .{if (owns) "_owner" else ".none"});
             try w.writeAll("    return _handle;\n");
         } else {
             try w.writeAll("    ");
@@ -4526,16 +4459,14 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
             try w.writeAll(");\n");
             try emitParamBorrowDrops(w, r, f.params);
             if (f.results.len != 0) {
-                if (flat_results.items.len == 0) {
-                    try w.writeAll("    _ = _result;\n");
-                } else if (!indirect_results) {
+                if (!indirect_results) {
                     try w.writeAll("    return ");
                     try emitLowerDirect(w, r, f.results[0].ty, "_result");
                     try w.writeAll(";\n");
                 } else {
                     const ret_buf = try retareaNameAlloc(gpa, wasm_name);
                     defer gpa.free(ret_buf);
-                    try emitStoreMem(w, r, f.results[0].ty, "_result", ret_buf, 0);
+                    lowers_result = try emitStoreResult(w, r, f.results[0].ty, ret_buf, wasm_name);
                     try w.writeAll("    return @bitCast(@as(u32, @intCast(");
                     try w.writeAll(ret_buf);
                     try w.writeAll(")));\n");
@@ -4545,7 +4476,7 @@ fn emitResourceExports(w: *std.Io.Writer, r: *Resolver, iface_zig_name: []const 
         try w.writeAll("}\n\n");
 
         if (m.kind != .constructor) {
-            try emitRetareaAndPostReturn(w, r, wasm_name, f.results, indirect_results, flat_results.items);
+            try emitRetareaAndPostReturn(w, r, wasm_name, f.results, indirect_results, flat_results.items, .{ .args = owns, .lowered_result = lowers_result });
         }
     }
 
@@ -4706,12 +4637,24 @@ test "import variant param lowers via switch expression" {
     try testing.expect(std.mem.indexOf(u8, src, "switch (_v") != null);
 }
 
-test "import with >16 flat params uses indirect-param area" {
+test "more than 16 flat params go through an argument area" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const pkg = try wit.parse(arena.allocator(),
         \\package demo:x@0.1.0;
+        \\interface big {
+        \\  resource thing {
+        \\    constructor();
+        \\    take: func(
+        \\      a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u32,
+        \\      a7: u32, a8: u32, a9: u32, a10: u32, a11: u32, a12: u32,
+        \\      a13: u32, a14: u32, a15: u32, a16: u32,
+        \\    );
+        \\  }
+        \\}
         \\world w {
+        \\  import big;
+        \\  export big;
         \\  import sum-many: func(
         \\    a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u32,
         \\    a7: u32, a8: u32, a9: u32, a10: u32, a11: u32, a12: u32,
@@ -4721,10 +4664,13 @@ test "import with >16 flat params uses indirect-param area" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // The extern signature collapses to a single i32 (args ptr) when
-    // >16 flat params, with one trailing i32 result slot.
-    try testing.expect(std.mem.indexOf(u8, src, "_argsarea") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "@extern(*const fn (i32) callconv(.c) i32") != null);
+    for ([_][]const u8{
+        "const _import_sum_many = @extern(*const fn (i32) callconv(.c) i32",
+        "const _import_take = @extern(*const fn (i32) callconv(.c) void",
+        // The handle of a method goes first in the area.
+        "@as(*i32, @ptrFromInt(_args_base)).* = @bitCast(@intFromEnum(_self));",
+        "_args_ptr: i32",
+    }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
 }
 
 test "doc comments propagate to generated bindings" {
@@ -4751,7 +4697,7 @@ test "doc comments propagate to generated bindings" {
     try testing.expect(std.mem.indexOf(u8, src, "/// Increment by one.") != null);
 }
 
-test "exported resource method with composite return emits retarea + post-return" {
+test "exported resources get a [dtor], and their methods and constructor end their tasks" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const pkg = try wit.parse(arena.allocator(),
@@ -4768,13 +4714,15 @@ test "exported resource method with composite return emits retarea + post-return
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // The fetch method returns result<string, u32> which flattens to
-    // 3 flat slots (disc + ptr + len) so it goes through the indirect
-    // path with a static retarea and a post-return hook.
+    // `[resource-drop]` is an import, so the destructor must be exported as `[dtor]`.
+    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"demo:x/cache@0.1.0#[dtor]entry\"") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "#[resource-drop]entry") == null);
+    // `fetch` returns through a return area, and its task ends in post-return.
     try testing.expect(std.mem.indexOf(u8, src, "_retarea_demo") != null);
     try testing.expect(std.mem.indexOf(u8, src, "cabi_post_demo") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.enterTask()") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.exitTask()") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.endTask(.none, .{});\n}") != null);
+    // A constructor has no post-return, so it ends its task inline.
+    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.endTask(.none, .{});\n    return _handle;") != null);
 }
 
 test "fixed-length list (list<T, N>) lifts to [N]T and round-trips memory" {
@@ -4799,60 +4747,7 @@ test "fixed-length list (list<T, N>) lifts to [N]T and round-trips memory" {
     try testing.expect(std.mem.indexOf(u8, src, "Error.Unsupported") == null);
 }
 
-test "resource method with >16 flat params uses indirect-param area on both sides" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package demo:x@0.1.0;
-        \\interface big {
-        \\  resource thing {
-        \\    constructor();
-        \\    take: func(
-        \\      a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u32,
-        \\      a7: u32, a8: u32, a9: u32, a10: u32, a11: u32, a12: u32,
-        \\      a13: u32, a14: u32, a15: u32, a16: u32,
-        \\    );
-        \\  }
-        \\}
-        \\world w {
-        \\  import big;
-        \\  export big;
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "@extern(*const fn (i32) callconv(.c) void") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "_argsarea") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "_args_ptr: i32") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "_args_base") != null);
-}
-
-test "async export emits [async-lift]/[callback]/[task-return] trio" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package demo:x@0.1.0;
-        \\interface kit {
-        \\  delay: async func(value: u32) -> u32;
-        \\}
-        \\world w {
-        \\  export kit;
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "@\"[async-lift]demo:x/kit@0.1.0#delay\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "@\"[callback][async-lift]demo:x/kit@0.1.0#delay\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".name = \"[task-return]delay\", .library_name = \"[export]demo:x/kit@0.1.0\"") != null);
-    // The callback chains back through async_cleanup so multi-step
-    // producers can re-schedule themselves from inside the cleanup,
-    // and the task's arena share is only released on EXIT.
-    try testing.expect(std.mem.indexOf(u8, src, "_ = _abi.async_cleanup.run();") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "const _outcome = _abi.async_cleanup.lift_outcome();") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "if (_outcome == 0) _realloc_state.exitTask();") != null);
-}
-
-test "async export emits typed state-machine dispatch and taskReturn thunk" {
+test "async exports dispatch to a plain function or a state machine" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const pkg = try wit.parse(arena.allocator(),
@@ -4866,22 +4761,25 @@ test "async export emits typed state-machine dispatch and taskReturn thunk" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // Typed taskReturn thunk emitted as a free function so the user
-    // can hand its address to a `*const fn(R) void` parameter.
-    try testing.expect(std.mem.indexOf(u8, src, "fn _task_return_helper_demo_x_kit_0_1_0_greet(_value: u32) void") != null);
-    // The [async-lift] dispatches on the user's export shape at comptime.
-    try testing.expect(std.mem.indexOf(u8, src, "if (comptime @typeInfo(@TypeOf(_exports.kit.greet)) == .type)") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "_Sm.start(_state, &_task_return_helper_demo_x_kit_0_1_0_greet, _a_name)") != null);
-    // Step dispatch: .exit frees + EXIT, .yield -> 1, .wait -> WAIT(set).
-    try testing.expect(std.mem.indexOf(u8, src, ".exit => {") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "_Slots.free();") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".yield => return 1,") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".wait => |_set| return @as(i32, @bitCast(@as(u32, 2) | (_set << 4))),") != null);
-    // The [callback] dispatches via Sm.step with the lifted event triple.
-    try testing.expect(std.mem.indexOf(u8, src, "_Sm.step(_state, @as(_abi.Event, @enumFromInt") != null);
+    for ([_][]const u8{
+        "@\"[async-lift]demo:x/kit@0.1.0#greet\"",
+        "@\"[callback][async-lift]demo:x/kit@0.1.0#greet\"",
+        ".name = \"[task-return]greet\", .library_name = \"[export]demo:x/kit@0.1.0\"",
+        // A cleanup can schedule another one, so the callback ends the task the same way `[async-lift]` does.
+        "const _owner = _abi.async_cleanup.owner();\n        _ = _abi.async_cleanup.run();",
+        // `taskReturn` is a plain function, so a state machine can take its address.
+        "fn _task_return_helper_demo_x_kit_0_1_0_greet(_value: u32) void",
+        "if (comptime @typeInfo(@TypeOf(_exports.kit.greet)) == .type)",
+        "_Sm.start(_state, &_task_return_helper_demo_x_kit_0_1_0_greet, _a_name)",
+        ".exit => {\n                _Slots.free();\n                return 0;",
+        ".yield => return 1,",
+        ".wait => |_set| return @as(i32, @bitCast(@as(u32, 2) | (_set << 4))),",
+        "_Sm.step(_state, @as(_abi.Event, @enumFromInt",
+    }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
+    try testing.expectEqual(2, std.mem.count(u8, src, "return _abi.async_cleanup.finishTask(_owner);"));
 }
 
-test "async export with void result emits zero-param taskReturn thunk" {
+test "async exports without a result call task.return with nothing" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const pkg = try wit.parse(arena.allocator(),
@@ -4892,8 +4790,12 @@ test "async export with void result emits zero-param taskReturn thunk" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "fn _task_return_helper_tick() void {") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "_task_return_tick.*();") != null);
+    for ([_][]const u8{
+        "@\"[async-lift]tick\"",
+        ".name = \"[task-return]tick\", .library_name = \"[export]$root\"",
+        "fn _task_return_helper_tick() void {",
+        "_task_return_tick.*();",
+    }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
 }
 
 test "async import emits [async-lower] extern and SubtaskResult drive" {
@@ -4908,8 +4810,83 @@ test "async import emits [async-lower] extern and SubtaskResult drive" {
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
     try testing.expect(std.mem.indexOf(u8, src, ".name = \"[async-lower]fetch\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "abi.SubtaskResult.unpack") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "abi.WaitableSet.init()") != null);
+    for ([_][]const u8{
+        "pub const intrinsics_fetch = struct {",
+        // result() keeps what it lifted, so a new start() must forget it.
+        \\            retarea: [4]u8 align(4) = undefined,
+        \\            lifted: ?Result = null,
+        \\
+        \\            pub fn start(_call: *Call, _a_url: []const u8) _abi.SubtaskResult {
+        \\                _call.lifted = null;
+        ,
+        "pub const Result = u32;",
+        "pub fn result(_call: *Call) Result {",
+        \\    pub fn fetch(_a_url: []const u8) intrinsics_fetch.Call.Result {
+        \\        var _call: intrinsics_fetch.Call = .{};
+        \\        const _status = _abi.awaitSubtask(_call.start(_a_url));
+        ,
+    }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
+}
+
+test "blocking imports and copies restore the caller's stack pointer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package demo:x@0.1.0;
+        \\interface i {
+        \\  resource r {
+        \\    constructor();
+        \\    get: func() -> string;
+        \\  }
+        \\  open: func() -> stream<u8>;
+        \\}
+        \\world w {
+        \\  import i;
+        \\  import now: func() -> u64;
+        \\}
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
+    defer testing.allocator.free(src);
+    for ([_][]const u8{
+        "const _f0 = _abi.call(_import_now, .{});",
+        "_abi.call(_import_get, .{_p0, @as(i32, @bitCast(",
+        "_abi.call(_drop, .{@as(i32, @bitCast(@intFromEnum(_self)))})",
+        "_abi.call(@\"[stream-read-0]open\", .{",
+        "_abi.call(@\"[stream-cancel-read-0]open\", .{",
+        "@\"[async-lower][stream-cancel-read-0]open\"(@intFromEnum(_handle))",
+    }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
+}
+
+test "async resource members get a cancellable Call in their own namespace" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const pkg = try wit.parse(arena.allocator(),
+        \\package demo:x@0.1.0;
+        \\interface i {
+        \\  resource r {
+        \\    fetch: async func(n: u32) -> u32;
+        \\    async-fetch: func() -> u32;
+        \\    wide: async func(a: u32, b: u32, c: u32, d: u32);
+        \\    narrow: async func(a: u32, b: u32, c: u32);
+        \\    make: static async func() -> r;
+        \\  }
+        \\}
+        \\world w {
+        \\  import i;
+        \\}
+    );
+    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
+    defer testing.allocator.free(src);
+    for ([_][]const u8{
+        // A sync member named like the async extern does not clash with it.
+        "const _import_async_fetch = ",
+        "const _import_async_lower = @extern(*const fn (i32, i32, i32) callconv(.c) i32, .{ .name = \"[async-lower][method]r.fetch\"",
+        // The receiver counts towards the four flat async parameters.
+        "const _import_async_lower = @extern(*const fn (i32) callconv(.c) i32, .{ .name = \"[async-lower][method]r.wide\"",
+        "const _import_async_lower = @extern(*const fn (i32, i32, i32, i32) callconv(.c) i32, .{ .name = \"[async-lower][method]r.narrow\"",
+        "const _import_async_lower = @extern(*const fn (i32) callconv(.c) i32, .{ .name = \"[async-lower][static]r.make\"",
+        "pub fn start(_call: *Call, _self: _types.r, _a_n: u32) _abi.SubtaskResult {",
+    }) |needle| try testing.expect(std.mem.indexOf(u8, src, needle) != null);
 }
 
 test "sync import with stream/future signature emits per-function intrinsics" {
@@ -4926,14 +4903,14 @@ test "sync import with stream/future signature emits per-function intrinsics" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // WASI 0.3 returns stream/future handles from *sync* functions
-    // (`read-via-stream` and friends), so the per-function canon
-    // intrinsics cannot be gated on `async func`.
+    // WASI 0.3 has sync functions that return streams and futures, so these don't depend on `async`.
     try testing.expect(std.mem.indexOf(u8, src, "pub const intrinsics_pipe = struct {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "extern \"demo:x/io@0.1.0\" fn @\"[stream-new-0]pipe\"()") != null);
     try testing.expect(std.mem.indexOf(u8, src, "extern \"demo:x/io@0.1.0\" fn @\"[future-read-1]pipe\"(") != null);
-    // Compound payloads expose the canonical element layout plus
-    // lift/lower so callers can use readRaw/writeRaw buffers.
+    // The slice helpers go through the raw ones, which pass address 0 for empty copies and cap the rest.
+    try testing.expectEqual(4, std.mem.count(u8, src, "(_handle, @intFromPtr(_buf.ptr), @intCast(_buf.len));"));
+    try testing.expectEqual(4, std.mem.count(u8, src, "@as(u32, @intCast(if (_n == 0) 0 else _ptr)), @min(_n, _abi.max_copy_len)"));
+    // Compound payloads only get the raw helpers, with `lift` and `lower` for the canonical layout.
     try testing.expect(std.mem.indexOf(u8, src, "pub fn readRaw(_handle: _abi.Future, _ptr: usize) _abi.CopyOutcome {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub fn lift(_base: usize) T {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub fn lower(_value: T, _base: usize) void {") != null);
@@ -4959,21 +4936,6 @@ test "resource method with stream result emits member intrinsics" {
     try testing.expect(std.mem.indexOf(u8, src, "pub const intrinsics_tap = struct {") != null);
     try testing.expect(std.mem.indexOf(u8, src, "extern \"demo:x/fsx@0.1.0\" fn @\"[stream-new-0][method]node.tap\"()") != null);
     try testing.expect(std.mem.indexOf(u8, src, "extern \"demo:x/fsx@0.1.0\" fn @\"[stream-drop-writable-0][method]node.tap\"(") != null);
-}
-
-test "async export with void result has zero-param task.return" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package demo:x@0.1.0;
-        \\world w {
-        \\  export ping: async func();
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    try testing.expect(std.mem.indexOf(u8, src, "@\"[async-lift]ping\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".name = \"[task-return]ping\", .library_name = \"[export]$root\"") != null);
 }
 
 test "async export with compound result lowers task.return as flat params" {
@@ -5006,9 +4968,7 @@ test "async export with compound result lowers task.return as flat params" {
     // alias, not a synthesized `<prefix>__value` that nothing defines.
     try testing.expect(std.mem.indexOf(u8, src, "fn _task_return_helper_demo_x_kit_0_1_0_poke(_value: kit_poke_result) void") != null);
     try testing.expect(std.mem.indexOf(u8, src, "__value") == null);
-    // File-scope cabi glue must reference `use`d cross-interface types
-    // through the source interface's struct — the exporting interface
-    // has no struct of its own at file scope.
+    // The exporting interface has no struct at file scope, so the glue reaches `use`d types through the interface that defines them.
     try testing.expect(std.mem.indexOf(u8, src, "const _T_a_t = _root.demo_x_deps.types.thing;") != null);
     try testing.expect(std.mem.indexOf(u8, src, "pub const kit_poke_result = union(enum) { ok: _root.demo_x_deps.types.thing, err: _root.demo_x_deps.types.fault };") != null);
 }
@@ -5028,10 +4988,7 @@ test "nested variant store lowering uses unique captures" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // The sync export spills result<string, fault> to a retarea via
-    // emitStoreMem. The nested `.err` arm switches on the variant
-    // inside the result capture — both captures must be distinct
-    // `_vN` names or Zig rejects the shadowing.
+    // The `.err` arm switches on the variant inside the result's capture, so the two captures need different names.
     try testing.expect(std.mem.indexOf(u8, src, "|_pl|") == null);
 }
 
@@ -5050,10 +5007,7 @@ test "list<T,N> projected to single flat slot in variant case lowers" {
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // The projection of the [2]u32 payload into slot 1 should index [1] —
-    // the second element of the fixed list.
     try testing.expect(std.mem.indexOf(u8, src, "Error.Unsupported") == null);
-    // Sanity: a switch over the variant must reference both cases.
     try testing.expect(std.mem.indexOf(u8, src, ".single") != null);
     try testing.expect(std.mem.indexOf(u8, src, ".quad") != null);
 }
@@ -5139,45 +5093,22 @@ test "list of records lifts and lowers element-wise through the canonical layout
         \\world w {
         \\  record rec { a: u8, b: u32 }
         \\  import give: func(xs: list<rec>);
+        \\  import count: func(ns: list<u32>);
         \\  export take: func(xs: list<rec>, ns: list<u32>) -> u32;
         \\}
     );
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
-    // The aggregate element must never be pointer-punned — Zig's
-    // automatic struct layout differs from the canonical layout.
+    // Zig lays out structs its own way, so a list of records can't be reinterpreted in place.
     try testing.expect(std.mem.indexOf(u8, src, "@as([*]const @typeInfo(_T_a_xs).pointer.child, @ptrFromInt") == null);
-    // Lift copies into a Zig array allocated from the realloc arena.
+    // Lift copies into a Zig array from `cabi_realloc` when the element doesn't fit, and hands the canonical buffer back.
     try testing.expect(std.mem.indexOf(u8, src, "@ptrCast(@alignCast(cabi_realloc(null, 0, @alignOf(_LT_") != null);
-    // Lower stores each element into a canonical buffer.
+    try testing.expect(std.mem.indexOf(u8, src, "_abi.realloc_state.release(@as([*]const u8, @ptrFromInt(_lp_") != null);
+    // Lower stores each element into a canonical buffer, freed once the call returns.
     try testing.expect(std.mem.indexOf(u8, src, "blk_ls_") != null);
+    try testing.expectEqual(1, std.mem.count(u8, src, "defer _abi.realloc_state.releaseSpan(_lowered);"));
     // Scalar elements keep the zero-copy pun.
     try testing.expect(std.mem.indexOf(u8, src, "@as([*]const @typeInfo(_T_a_ns).pointer.child, @ptrFromInt") != null);
-}
-
-test "exported resource emits the [dtor] destructor export" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package demo:x@0.1.0;
-        \\interface cache {
-        \\  resource entry {
-        \\    constructor();
-        \\  }
-        \\}
-        \\world w {
-        \\  export cache;
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    // wit-component only wires `[dtor]<res>` as the resource
-    // destructor; `[resource-drop]` is the import for dropping
-    // handles, never an export name.
-    try testing.expect(std.mem.indexOf(u8, src, "export fn @\"demo:x/cache@0.1.0#[dtor]entry\"") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "#[resource-drop]entry") == null);
-    // The constructor retires its task share inline (no post-return).
-    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.exitTask();\n    return _handle;") != null);
 }
 
 test "import wrappers lift single-flat small ints, char, and named types" {
@@ -5224,26 +5155,6 @@ test "single-flat record and payload-less variant export results lower directly"
     try testing.expect(std.mem.indexOf(u8, src, "return @as(i32, switch (_result) { .a => 0, .b => 1, });") != null);
 }
 
-test "zero-flat empty-record results are constructed/discarded" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const pkg = try wit.parse(arena.allocator(),
-        \\package demo:x@0.1.0;
-        \\world w {
-        \\  record empty {}
-        \\  import loade: func() -> empty;
-        \\  export gete: func() -> empty;
-        \\}
-    );
-    const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
-    defer testing.allocator.free(src);
-    // The extern returns void; the wrapper constructs the empty value.
-    try testing.expect(std.mem.indexOf(u8, src, "return .{  };") != null);
-    // The export discards the result — nothing to lower.
-    try testing.expect(std.mem.indexOf(u8, src, "_ = _result;") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "export fn gete() void") != null);
-}
-
 test "char and enum lifts validate through abi helpers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -5263,7 +5174,7 @@ test "char and enum lifts validate through abi helpers" {
     try testing.expect(std.mem.indexOf(u8, src, "return _abi.liftEnum(color, @as(u32, @bitCast(_f0)));") != null);
 }
 
-test "sync exports pair enterTask with the post-return exitTask" {
+test "sync exports pair enterTask with the post-return endTask" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const pkg = try wit.parse(arena.allocator(),
@@ -5275,7 +5186,7 @@ test "sync exports pair enterTask with the post-return exitTask" {
     const src = try generateWorld(testing.allocator, pkg, pkg.worlds[0], .{});
     defer testing.allocator.free(src);
     try testing.expect(std.mem.indexOf(u8, src, "export fn greet(_f0: i32, _f1: i32) i32 {\n    _realloc_state.enterTask();") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.exitTask();\n}") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "realloc_state.endTask(_owner_greet, .{});\n}") != null);
     try testing.expect(std.mem.indexOf(u8, src, "realloc_state.reset()") == null);
 }
 
@@ -5295,7 +5206,7 @@ test "map codegen despecializes to list<tuple<K, V>>" {
     // Pairs are not punnable, so both directions go element-wise with
     // the canonical 12-byte stride of tuple<string, u32>.
     try testing.expect(std.mem.indexOf(u8, src, "* 12") != null);
-    try testing.expect(std.mem.indexOf(u8, src, ".@\"0\".ptr") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "_abi.sliceAddress(_se_0.@\"0\")") != null);
     // The import lowers ptr+len like any list.
     try testing.expect(std.mem.indexOf(u8, src, "@extern(*const fn (i32, i32) callconv(.c) void") != null);
 

@@ -33,8 +33,8 @@ pub const NetError = error{
     InvalidAddress,
 } || StreamError || std.mem.Allocator.Error;
 
-/// Map a generated `wasi:filesystem` `error-code` (0.2 enum or 0.3
-/// variant — the tag set below exists in both) onto `FsError`.
+/// Maps a `wasi:filesystem` error code onto `FsError`.
+/// The tags below exist in both the 0.2 enum and the 0.3 variant.
 pub fn mapFsError(e: anytype) FsError {
     return switch (e) {
         .access, .not_permitted => error.FsAccess,
@@ -53,17 +53,19 @@ pub fn mapFsError(e: anytype) FsError {
     };
 }
 
-/// Fill `buf` by repeatedly calling a host `get-*-bytes(max_len)`
-/// import until it stops producing.
-pub fn fillFromHost(comptime get_bytes: anytype, buf: []u8) void {
+/// Fills `buf` by calling a host `get-*-bytes(max-len)` import until it stops producing.
+/// Returns how many bytes were filled, which is short only if the host ran dry.
+pub fn fillFromHost(comptime get_bytes: anytype, buf: []u8) usize {
     var off: usize = 0;
     while (off < buf.len) {
         const chunk = get_bytes(@intCast(buf.len - off));
+        defer abi.realloc_state.release(chunk);
         if (chunk.len == 0) break;
         const n = @min(chunk.len, buf.len - off);
         @memcpy(buf[off..][0..n], chunk[0..n]);
         off += n;
     }
+    return off;
 }
 
 /// Resolve `path` against the longest matching preopen in `dirs` (a
@@ -163,11 +165,10 @@ pub fn parseUrl(url: []const u8) ?ParsedUrl {
     return .{ .https = https, .host = host, .path = path };
 }
 
-/// Copy a slice of lifted tuples into `gpa`-owned memory, deep-copying
-/// every `[]const u8` field. Lifted import results live in the
-/// cabi_realloc arena, which is reset when the last live export task
-/// exits — anything cached across export calls must own stable copies.
+/// Copies a list of tuples returned by an import into `gpa`-owned memory, strings included, and hands the original back to the bindings.
+/// Use it for import results that are cached across calls.
 pub fn dupeTuplesStable(gpa: std.mem.Allocator, fresh: anytype) @TypeOf(fresh) {
+    defer abi.realloc_state.releaseValue(fresh);
     const T = @typeInfo(@TypeOf(fresh)).pointer.child;
     const info = @typeInfo(T).@"struct";
     const stable = gpa.alloc(T, fresh.len) catch @panic("oom");
@@ -187,7 +188,7 @@ pub fn Random(comptime b: type) type {
     return struct {
         /// Fill `buf` with cryptographically secure random bytes.
         pub fn bytes(buf: []u8) void {
-            fillFromHost(b.wasi_random_random.get_random_bytes, buf);
+            _ = fillFromHost(b.wasi_random_random.get_random_bytes, buf);
         }
 
         /// Allocate `len` cryptographically secure random bytes.
@@ -208,7 +209,7 @@ pub fn Random(comptime b: type) type {
         /// security-sensitive.
         pub const insecure = struct {
             pub fn bytes(buf: []u8) void {
-                fillFromHost(b.wasi_random_insecure.get_insecure_random_bytes, buf);
+                _ = fillFromHost(b.wasi_random_insecure.get_insecure_random_bytes, buf);
             }
             pub fn int() u64 {
                 return b.wasi_random_insecure.get_insecure_random_u64();

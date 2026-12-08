@@ -24,14 +24,11 @@
 //! };
 //! ```
 //!
-//! The wrapper is generic over the bindings type so it works against
-//! any world whose imports include the relevant WASI interfaces. Because
-//! Zig only semantically analyses a generic instantiation on the paths
-//! that are actually called, importing this module does not force the
-//! caller's world to include every interface — only the ones whose
-//! helpers are exercised.
+//! The wrapper is generic over the bindings type, so it works with any world that imports the WASI interfaces it uses.
+//! Zig only compiles the helpers a program calls, so a world needs just the interfaces behind those.
 
 const std = @import("std");
+const abi = @import("abi.zig");
 const common = @import("wasi_common.zig");
 
 pub fn Wasi(comptime b: type) type {
@@ -465,7 +462,7 @@ pub fn Wasi(comptime b: type) type {
             fn cachedPreopens() []const struct { fst.types.descriptor, []const u8 } {
                 if (preopens_cache) |c| return c;
                 const fresh = fsp.get_directories();
-                preopens_cache = common.dupeTuplesStable(std.heap.wasm_allocator, fresh);
+                preopens_cache = common.dupeTuplesStable(abi.allocator, fresh);
                 return preopens_cache.?;
             }
 
@@ -789,9 +786,8 @@ pub fn Wasi(comptime b: type) type {
                     return drainStream(gpa, self.input, max_bytes);
                 }
 
-                /// Drop the connection's streams and socket. Idempotent —
-                /// `defer conn.close()` plus a final `conn.close()` on
-                /// the happy path will not double-drop.
+                /// Drops the connection's streams and socket.
+                /// Calling it twice is fine, so `defer conn.close()` can sit next to an explicit close.
                 pub fn close(self: *TcpStream) void {
                     if (self.closed) return;
                     self.closed = true;

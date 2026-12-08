@@ -53,15 +53,12 @@ pub const PackagePath = struct {
     version: ?Version = null,
 };
 
-/// A "use" statement. Inside an interface or world it brings names
-/// into scope (`use foo.{x, y as z};` — `items` is always non-null).
-/// At package level it binds an interface id (`use ns:pkg/i as j;` —
-/// `items` is null and `alias` holds the optional local name).
+/// A "use" statement.
+/// Inside an interface or world it brings names into scope (`use foo.{x, y as z};`, where `items` is always set).
+/// At package level it binds an interface id (`use ns:pkg/i as j;`, where `items` is null and `alias` holds the optional local name).
 pub const Use = struct {
-    /// Path to the source interface. `interface` is required for
-    /// item-level uses (`use foo.{x}`) — when the path is just a
-    /// local identifier it appears as `interface` with empty
-    /// namespace/name.
+    /// Path to the source interface.
+    /// Item-level uses (`use foo.{x}`) always have an `interface`, and a bare local name shows up as an `interface` with an empty namespace and name.
     path: PackagePath,
     /// Non-null (possibly empty) for interface/world-scoped uses;
     /// each entry is `(orig_name, optional_local_alias)`. Null for
@@ -118,9 +115,8 @@ pub const TypeRef = struct {
         // handles -------------------------------------------------------
         own: []const u8, // resource name
         borrow: []const u8, // resource name
-        /// `map<K, V>` (WASI 0.3.1). The payload is the element as a
-        /// `tuple<K, V>`, so ABI code treats the whole thing like
-        /// `list<tuple<K, V>>` — its canonical despecialization.
+        /// `map<K, V>` (WASI 0.3.1).
+        /// The payload is the element as a `tuple<K, V>`, so ABI code handles it like `list<tuple<K, V>>`, which is what it despecializes to.
         map: *const TypeRef,
         // async types ---------------------------------------------------
         stream: ?*const TypeRef,
@@ -209,24 +205,21 @@ pub const ExternKind = enum { import, @"export" };
 
 /// What a world import/export refers to.
 pub const ExternBody = union(enum) {
-    /// `import foo;` — by-name binding to a sibling interface/type
-    /// in the same package, or a cross-package path like
-    /// `import wasi:io/streams@0.2.8;`. The plain form is stored
-    /// with empty namespace/name.
+    /// `import foo;` binds a sibling interface or type by name, and `import wasi:io/streams@0.2.8;` names one in another package.
+    /// The plain form is stored with an empty namespace and name.
     plain: PackagePath,
     /// `import foo: func(...) [-> T];`
     func: Func,
     /// `import foo: interface { ... }`
     inline_interface: InlineInterface,
-    /// `import foo: <type-expr>;` — value import (post-MVP).
+    /// `import foo: <type-expr>;`, a value import (post-MVP).
     value: TypeRef,
 };
 
 pub const Extern = struct {
     kind: ExternKind,
-    /// Name used to bind the import/export, or the path string for
-    /// plain forms (we keep both — `name` is the local identifier
-    /// extracted from the path when applicable).
+    /// The name the import or export is bound to.
+    /// For the plain forms it is the local identifier taken from the path.
     name: []const u8,
     body: ExternBody,
     /// True for the plain-named form `import users: store;` (WASI
@@ -307,7 +300,7 @@ fn isValidLabel(id: []const u8) bool {
 }
 
 /// Keywords that cannot appear unescaped where a type name is expected.
-/// Type-shaped keywords (`list`, `option`, primitives, …) are consumed
+/// Type-shaped keywords (`list`, `option`, primitives, ...) are consumed
 /// by dedicated branches before the named-type fallback runs.
 fn isKeyword(id: []const u8) bool {
     const keywords = [_][]const u8{
@@ -763,10 +756,9 @@ const Parser = struct {
     }
 
     const UseMode = enum {
-        /// Package level: `use <path> [as <id>];` — no item list.
+        /// Package level: `use <path> [as <id>];`, with no item list.
         toplevel,
-        /// Interface/world level: `use <path>.{a, b as c};` — the item
-        /// list is mandatory.
+        /// Interface or world level: `use <path>.{a, b as c};`, where the item list is required.
         scoped,
     };
 
@@ -981,7 +973,7 @@ const Parser = struct {
                         };
                     },
                     '/', '@' => {
-                        // `ident:…` was a plain path all along.
+                        // `ident:...` was a plain path all along.
                         self.tok.pos = save;
                         const path = try self.parsePathTail(ident);
                         try self.tok.expect(";");
@@ -1129,6 +1121,7 @@ const Parser = struct {
                     break;
                 }
             }
+            if (fields.items.len == 0) return Error.UnexpectedToken;
             return .{ .name = name, .body = .{ .record = try fields.toOwnedSlice(self.gpa) }, .docs = docs, .gate = gate };
         }
         if (try self.tok.consumeWord("variant")) {
@@ -1172,6 +1165,7 @@ const Parser = struct {
         if (try self.tok.consumeWord("flags")) {
             const name = try self.tok.expectIdent();
             const labels = try self.parseGatedLabelList();
+            if (labels.len == 0) return Error.UnexpectedToken;
             const out = try self.gpa.alloc(FlagLabel, labels.len);
             for (labels, 0..) |l, i| out[i] = .{ .name = l.name, .docs = l.docs, .gate = l.gate };
             return .{ .name = name, .body = .{ .flags = out }, .docs = docs, .gate = gate };
@@ -1269,6 +1263,7 @@ const Parser = struct {
                     self.tok.pos += 1;
                 }
                 const n = std.fmt.parseInt(u32, self.tok.src[num_start..self.tok.pos], 10) catch return Error.UnexpectedToken;
+                if (n == 0) return Error.UnexpectedToken;
                 try self.tok.expect(">");
                 return .{ .kind = .{ .list_fixed = .{ .elem = boxed, .len = n } } };
             }
@@ -1320,6 +1315,7 @@ const Parser = struct {
                 try self.tok.expect(">");
                 break;
             }
+            if (elems.items.len == 0) return Error.UnexpectedToken;
             return .{ .kind = .{ .tuple = try elems.toOwnedSlice(self.gpa) } };
         }
         if (try self.tok.consumeWord("map")) {
@@ -1799,13 +1795,13 @@ test "package-level use takes an alias, scoped use requires items" {
     try testing.expectEqualStrings("thing", pkg.uses[0].path.interface.?);
     try testing.expect(pkg.uses[0].items == null);
     try testing.expect(pkg.uses[1].alias == null);
-    // Item lists are not allowed at package level…
+    // Item lists are not allowed at package level...
     try testing.expectError(Error.UnexpectedToken, parse(arena.allocator(),
         \\package a:b;
         \\interface thing { type t = u32; }
         \\use thing.{t};
     ));
-    // …and are mandatory inside interfaces and worlds.
+    // ...and are mandatory inside interfaces and worlds.
     try testing.expectError(Error.UnexpectedToken, parse(arena.allocator(),
         \\package a:b;
         \\interface dep { type t = u32; }
@@ -1899,26 +1895,13 @@ test "result<_> requires an error type" {
     try testing.expect(r.ok == null and r.err != null);
 }
 
-test "empty enum and variant are rejected, empty record and flags allowed" {
+test "types without members are rejected" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectError(Error.UnexpectedToken, parse(arena.allocator(),
-        \\package a:b;
-        \\interface i { enum e {} }
-    ));
-    try testing.expectError(Error.UnexpectedToken, parse(arena.allocator(),
-        \\package a:b;
-        \\interface i { variant v {} }
-    ));
-    const pkg = try parse(arena.allocator(),
-        \\package a:b;
-        \\interface i {
-        \\  record r {}
-        \\  flags fl {}
-        \\}
-    );
-    try testing.expectEqual(@as(usize, 0), pkg.interfaces[0].types[0].body.record.len);
-    try testing.expectEqual(@as(usize, 0), pkg.interfaces[0].types[1].body.flags.len);
+    for ([_][]const u8{ "enum e {}", "variant v {}", "record r {}", "flags fl {}", "type t = tuple<>;", "type t = list<u8, 0>;" }) |decl| {
+        const src = try std.fmt.allocPrint(arena.allocator(), "package a:b;\ninterface i {{ {s} }}\n", .{decl});
+        try testing.expectError(Error.UnexpectedToken, parse(arena.allocator(), src));
+    }
 }
 
 test "type nesting depth is bounded" {
@@ -1935,18 +1918,16 @@ test "type nesting depth is bounded" {
     try testing.expectError(Error.NestingTooDeep, parse(gpa, src.items));
 }
 
-test "tuple lists accept a trailing comma and may be empty" {
+test "tuple lists accept a trailing comma" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const pkg = try parse(arena.allocator(),
         \\package a:b;
         \\interface i {
         \\  type t = tuple<u32, u64,>;
-        \\  type e = tuple<>;
         \\}
     );
     try testing.expectEqual(@as(usize, 2), pkg.interfaces[0].types[0].body.alias.kind.tuple.len);
-    try testing.expectEqual(@as(usize, 0), pkg.interfaces[0].types[1].body.alias.kind.tuple.len);
 }
 
 test "only the first label fragment must start with a letter" {

@@ -1,24 +1,17 @@
 //! Top-level module for `zig_wasi_components`.
 //!
 //! This package implements the WebAssembly Component Model in Zig.
-//! It is organised into three layers:
+//! It is organized into three layers:
 //!
-//!   * `wit`   — parser for the WIT (Wasm Interface Type) text format.
-//!   * `abi`   — runtime helpers implementing the canonical ABI
-//!               (lifting/lowering, `cabi_realloc`, `cabi_post_*`).
-//!               Designed to be compiled into a guest core wasm module
-//!               targeting wasm32-freestanding.
-//!   * `codegen` — turns a parsed WIT world into Zig source code that
-//!               wires guest exports and host imports to the ABI layer.
+//!   * `wit`: the parser for the WIT (Wasm Interface Type) text format.
+//!   * `abi`: the canonical ABI runtime (lifting and lowering, `cabi_realloc`, `cabi_post_*`), compiled into the guest's core module.
+//!   * `codegen`: turns a parsed WIT world into Zig source that wires guest exports and host imports to `abi`.
 //!
-//! The standard build pipeline is identical to the one used by
-//! `wit-bindgen` / `cargo-component` for Rust:
+//! The build pipeline is the same as `wit-bindgen` and `cargo-component` use for Rust:
 //!
-//!   1. Generate Zig bindings from a WIT world (via `codegen`).
-//!   2. Compile the user's Zig code, linking in the `abi` runtime,
-//!      to wasm32-freestanding.
-//!   3. Use `wasm-tools component embed` + `component new` to wrap
-//!      the resulting core module into a real `.wasm` component.
+//!   1. Generate Zig bindings from a WIT world with `codegen`.
+//!   2. Compile the Zig code to a core wasm module, with the `abi` runtime linked in.
+//!   3. Wrap that module into a `.wasm` component with `wasm-tools component embed` and `component new`.
 //!
 //! See `LOG.md` in the repository for a running development log.
 

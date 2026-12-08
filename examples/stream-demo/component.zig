@@ -35,9 +35,9 @@ const fibonacci_stream = bindings.intrinsics_demo_streams_numbers_0_3_0_fibonacc
 const max_elems = 64;
 
 /// Shared state-machine body for a stream of scalar `Elem`s. `produce`
-/// fills the caller's buffer with the first elements; everything else —
-/// minting the stream, the single async write, `task.return`, and the
-/// drain handshake — is identical across element types.
+/// fills the caller's buffer with the first elements; everything else
+/// (minting the stream, the single async write, `task.return`, and the
+/// drain handshake) is identical across element types.
 fn StreamProducer(comptime ns: type, comptime produce: fn (buf: []ns.T) void) type {
     return struct {
         const Elem = ns.T;

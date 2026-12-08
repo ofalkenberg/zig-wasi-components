@@ -1,11 +1,6 @@
-//! Runtime coverage for the http side of `wasi3` against the real
-//! `wasi:http/service@0.3.2` world. `handle` answers every request
-//! with a body-less 200 whose headers report the outcome of an
-//! outbound `wasi3.http.fetch` — so one `curl` against
-//! `wasmtime serve -S p3,cli` exercises request drop, the client
-//! wrappers (request construction, trailers delivery, consume-body),
-//! and response construction with a parked trailers write that is
-//! reaped after the task returns.
+//! Runtime coverage for the http side of `wasi3` against the real `wasi:http/service@0.3.3` world.
+//! `handle` answers every request with a body-less 200 whose headers report the outcome of an outbound `wasi3.http.fetch`.
+//! One `curl` against `wasmtime serve -S p3,cli` then covers request drop, the client wrappers (request construction, trailers delivery, consume-body), and response construction with a parked trailers write that is reaped after the task returns.
 
 const std = @import("std");
 const bindings = @import("bindings");
@@ -21,10 +16,8 @@ const resp_res = wht.resources.response;
 const rn = resp_res.intrinsics_new;
 const gpa = std.heap.wasm_allocator;
 
-// The parked trailers write resolves only after the host has received
-// the response, i.e. after `handle` returns — and concurrent requests
-// share this instance, so every in-flight response carries its own
-// delivery state, handed to the cleanup callback as its context.
+// The parked trailers write only resolves once the host has the response, which is after `handle` returns.
+// Concurrent requests share this instance, so each in-flight response carries its own delivery state, passed to the cleanup callback as its context.
 const TrailersCleanup = struct {
     delivery: abi.FutureDelivery(rn.future1),
     set: abi.WaitableSet,
@@ -40,9 +33,8 @@ fn cleanupTrailers(ctx: ?*anyopaque) void {
 pub const wit_exports = struct {
     pub const handler = struct {
         pub fn handle(request: wht.types.request) bindings.handler_handle_result {
-            // `/bad` swaps in an unparseable authority, driving fetch's
-            // error path (request drop + parked-write abandon) instead
-            // of its success path — the response must still arrive.
+            // `/bad` swaps in an unparseable authority to drive fetch's error path (request drop and parked-write abandon).
+            // The response must still arrive.
             const path = wht.resources.request.get_path_with_query(request);
             const want_bad = path != null and std.mem.eql(u8, path.?, "/bad");
             wht.resources.request.drop(request);
@@ -84,7 +76,7 @@ pub const wit_exports = struct {
 
             if (c.delivery.pending) {
                 c.set = abi.WaitableSet.init();
-                c.set.join(@intFromEnum(c.delivery.writable));
+                c.set.join(@backingInt(c.delivery.writable));
                 abi.async_cleanup.schedule(c.set.handle, &cleanupTrailers, c);
             } else {
                 // Write already resolved: dispose inline, no callback
