@@ -6,12 +6,10 @@ Once they work, your setup is ready for [your first component](workflow.md).
 ## What you need
 
 - Zig `0.18.0-dev.1725+92560fcad` or newer.
-- [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) on your `PATH` (`cargo install wasm-tools`).
-- [Wasmtime](https://wasmtime.dev) 51 or newer to run components.
+- [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) 1.253.0 or newer on your `PATH` (`cargo install wasm-tools`).
+- [Wasmtime](https://wasmtime.dev) 49 or newer to run components.
 - A Rust toolchain, only for the examples with a Rust host: `demo`, `dual`, `resource`, `async-basic` and `stream-demo`.
 - `cargo-component`, only for the Rust half of `dual` (`cargo install cargo-component`).
-
-If you're stuck on an older Wasmtime, `wasmtime run --invoke` needs 33 or newer, `wasi-demo-p3` needs 46 or newer, and `std-io` needs 51.
 
 The Rust hosts embed their own Wasmtime, so your CLI version doesn't matter for them.
 

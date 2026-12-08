@@ -8,9 +8,16 @@ zig test src/root.zig -O ReleaseFast
 ```
 
 `test-components` uses the Zig executable that started the build.
-It needs Python 3, `wasm-tools`, and `wasmtime` on `PATH`.
+It needs Python 3, `wasm-tools` 1.253.0 or newer, and Wasmtime 49 or newer on `PATH`.
+
 It checks the fixture WIT with the reference parser, then compiles the generated bindings and validates the components in Debug and ReleaseSmall.
-The WASI 0.3.3 fixtures check all imports used by the command and HTTP service bindings, including optional interfaces.
+
+The WASI 0.3.3 fixtures build the `wasi:cli` `imports` and `command` worlds and the `wasi:http` `service` and `filter` worlds, with the service in both export forms.
+
+They keep every generated import alive, optional interfaces included, so `component new` checks each one against its world.
+
+The `wasi:http` `middleware` world has no fixture yet.
+
 The runtime fixtures check returned values in Wasmtime.
 Imported calls use a second component as their implementation.
 Temporary build files are removed when the runner exits.
@@ -128,34 +135,40 @@ coverage are deliberately tied to those failures.
    `http-finish.zig` verifies that this exact mismatch returns `BodyFailed`
    without trapping in either build mode.
 
-Validation on 2026-09-10 used Zig `0.17.0-dev.2119+1bc892110`, wasm-tools
-`1.258.0`, and the Wasmtime CLI `48.0.1`. Native Debug tests passed 72/72;
-the library's ReleaseFast tests passed 71/71. Component regressions passed
-in both modes. The existing examples built with:
+Validation on 2026-12-08 used Zig `0.18.0-dev.1725+92560fcad`, wasm-tools `1.264.0`, and the Wasmtime CLI `51.0.1`.
+
+Native Debug tests passed 90/90, and the library's ReleaseFast tests passed 89/89.
+
+Component regressions passed in both modes, and every example built with:
 
 ```sh
-zig build demo dual resource http-get wasi-demo async-basic stream-demo wasi-demo-p3
+zig build demo dual resource http-get async-basic stream-demo wasi-demo wasi-demo-p3 std-io
 ```
 
-The existing Rust hosts passed for greeter, resource lifecycle, async calls,
-and typed streams against the rebuilt components (their locked Wasmtime
-versions are 45.0.0 and 45.0.2). The WASI-p2 and WASI-p3 commands passed
-filesystem round trips, clock checks, and DNS lookups with network access
-enabled, using temporary preopen directories. The WASI-p2 command also
-completed its HTTPS request. The WASI-p3 HTTP service handled two concurrent
-success requests and two concurrent error requests, all returning 200 with
-the expected upstream-status headers. These runtime checks used:
+The Rust hosts for greeter, resource, async-basic and stream-demo printed the output that `docs/getting-started.md` expects.
+They lock Wasmtime 45.0.0, and 45.0.2 for stream-demo.
 
-```sh
-wasmtime run -S p3,inherit-network,allow-ip-name-lookup \
-  -W component-model-async,component-model-more-async-builtins,component-model-async-stackful \
-  --dir "$temporary_directory::." zig-out/wasm/wasi-demo-p3.component.wasm
-wasmtime serve -S p3,cli \
-  -W component-model-async,component-model-more-async-builtins,component-model-async-stackful \
-  --addr 127.0.0.1:8080 zig-out/wasm/wasi-http-check.component.wasm
-```
+The dual host only ran against the Zig component, because `cargo-component` wasn't installed to build the Rust implementation.
 
-These tests establish the listed counterexamples and their corrected
-behavior. Full WASI-p3 conformance, exhaustive cancellation and scheduling
-behavior, and all malformed ABI inputs remain unproven. The dual example's
-Rust implementation and host were not run.
+The runtime checks used the commands from `docs/getting-started.md`, with temporary preopened directories.
+
+The http-get and wasi-demo commands completed their HTTPS requests with status 200, and wasi-demo also passed its file round trip and DNS lookup.
+
+wasi-demo-p3 passed its file round trip, clock and DNS checks, and the WASI 0.3 HTTP service answered two concurrent requests with `x-upstream-status: 200`.
+
+std-io hashed four files, an empty one included, to the same digests as `shasum -a 256`.
+
+The minimum versions in the user docs come from running the component regressions and every example step against older releases.
+wasm-tools 1.253.0 passes everything.
+
+1.252.0 can't wrap the cooperative threading built-ins, such as `[thread-resume-later]`, that `std-io` and the `std.Io` fixtures import.
+
+1.240.0 can't wrap async imports or stream intrinsics, which 1.241.2 can.
+
+Wasmtime 49.0.7 passed the component regressions and ran http-get, wasi-demo, wasi-demo-p3, the HTTP service and std-io.
+
+Wasmtime releases before 49 aren't supported.
+
+These tests establish the listed counterexamples and their corrected behavior.
+
+Full WASI 0.3 conformance, exhaustive cancellation and scheduling behavior, and all malformed ABI inputs remain unproven.

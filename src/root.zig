@@ -12,8 +12,6 @@
 //!   1. Generate Zig bindings from a WIT world with `codegen`.
 //!   2. Compile the Zig code to a core wasm module, with the `abi` runtime linked in.
 //!   3. Wrap that module into a `.wasm` component with `wasm-tools component embed` and `component new`.
-//!
-//! See `LOG.md` in the repository for a running development log.
 
 const std = @import("std");
 

@@ -14,7 +14,9 @@ Every WIT type works in both directions, from records, variants, flags and lists
 
 Functions can be sync or async, and streams and futures are supported for imports and exports alike.
 
-Bindings can be generated for WASI 0.2 and WASI 0.3 worlds, up to 0.3.3, such as `wasi:cli`, `wasi:filesystem`, `wasi:sockets` and `wasi:http`.
+Bindings can be generated for WASI 0.2 and WASI 0.3 worlds, such as `wasi:cli`, `wasi:filesystem`, `wasi:sockets` and `wasi:http`.
+
+The examples ship the WIT for WASI 0.2.6 and 0.3.3, which are the versions this project is tested against.
 
 On top of the raw bindings, a convenience module wraps the common WASI calls (clocks, randomness, stdio, files, DNS, TCP and HTTP) in ordinary Zig functions.
 
@@ -23,8 +25,8 @@ For WASI 0.3, there is also a `std.Io` implementation, so a component can use `s
 ## Requirements
 
 - Zig 0.18
-- [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools)
-- [Wasmtime](https://wasmtime.dev) 51 or newer to run the components
+- [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) 1.253.0 or newer
+- [Wasmtime](https://wasmtime.dev) 49 or newer to run the components
 - A Rust toolchain, only for the examples that use a Rust host
 
 ## A quick look

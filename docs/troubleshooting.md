@@ -80,6 +80,17 @@ A stale import fails the same way, with `failed to resolve import ...`.
 A function missing on the Zig side fails earlier, when compiling, with `has no member named ...`.
 Remember that WIT hyphens become underscores, so `format-greeting` is `format_greeting` in `wit_exports`.
 
+### `failed to resolve import` for an `[async-lower]`, `[task-return]`, `[stream-...]` or `[thread-...]` function
+
+Your `wasm-tools` is probably too old for the async or threading built-ins that the bindings import.
+
+The message ends with something like ``is missing function `[async-lower]tick` that is required by the module`` or ``no top-level imported function `[thread-resume-later]` specified``.
+
+Upgrade to the version listed in the [requirements](../README.md#requirements), for example with `cargo install wasm-tools`, and build again.
+
+If `wasm-tools --version` already shows 1.253.0 or newer, the bindings are probably stale.
+Regenerate them from the same WIT and world you pass to `embed`.
+
 ### `type mismatch for function ...: expected ... but found ...`
 
 The core signature of an export doesn't match the WIT you passed to `embed`.
@@ -165,10 +176,7 @@ Add `-S http=y` to the `wasmtime run` command line to enable `wasi:http`.
 
 For a WASI 0.3 component, first check that you passed `-S p3`.
 
-If you did, your Wasmtime is probably too old.
-Wasmtime 45 and earlier ship a pre-release of WASI 0.3 with different version strings, so components built against the final release can't link.
-
-Upgrade Wasmtime to the version listed in the [requirements](../README.md#requirements).
+If you did, your Wasmtime is probably too old, so upgrade it to the version listed in the [requirements](../README.md#requirements).
 
 ### `synchronous stream.write requires the component model more async builtins feature`
 
