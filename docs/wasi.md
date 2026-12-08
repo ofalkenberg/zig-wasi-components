@@ -1,21 +1,8 @@
 # Working with WASI worlds
 
-You can generate bindings for the bundled WASI packages by combining their WIT files first.
-Each package ships as a directory of `.wit` files, not a single file.
-Those files `use` types from sibling packages.
+WASI packages such as `wasi:cli`, `wasi:io`, `wasi:filesystem` and `wasi:http` ship as directories of `.wit` files that `use` types from each other.
 
-Examples include:
-
-- `wasi:cli`
-- `wasi:http`
-- `wasi:io`
-- `wasi:filesystem`
-
-The `gen` subcommand reads one WIT file at a time and doesn't follow a `deps/` tree.
-So WASI bindings need one extra step: flatten the world and every transitive dependency into one file.
-Then run `gen` on that file.
-
-Here's how that works, including a component that targets `wasi:cli/run`.
+`gen` reads a single file and doesn't follow a `deps/` tree, so you flatten the world and its dependencies into one file first.
 
 ## The recipe
 
@@ -24,15 +11,7 @@ wasm-tools component wit <wit-dir> > resolved.wit
 zig_wasi_components gen resolved.wit <world-name> > bindings.zig
 ```
 
-`wasm-tools component wit` walks the directory and resolves every
-`use foo:bar/baz` reference.
-It prints your package plus every package found under `deps/` as a
-single multi-package WIT document, whether your world uses them or not.
-The generator understands this block form directly.
-
-Point `<wit-dir>` at a directory whose top level is the package that declares your world.
-Put the WASI dependencies in a `deps/` subdirectory beside that top-level file.
-For example:
+`<wit-dir>` is the directory that holds your own package, with the WASI packages in a `deps/` subdirectory:
 
 ```
 my-component/
@@ -45,26 +24,31 @@ my-component/
       ...
 ```
 
-`wasm-tools` finds the dependencies automatically, so you don't need to pass them explicitly.
+`wasm-tools` finds the dependencies by itself.
+It prints your package and every package under `deps/` as one multi-package WIT document, which `gen` reads directly.
 
-## Worked example: a `wasi:cli` component
+`wasm-tools` leaves out items marked `@unstable` unless you enable their feature with `--features <name>` or `--all-features`.
+Pass the same flag when you flatten and when you run `component embed`.
 
-We'll build a component that exports `wasi:cli/run`.
-That's the entry point Wasmtime calls when you run a component as a command.
+Keep `resolved.wit` outside the WIT directory.
+Otherwise the world is declared twice, and the next `wasm-tools` command on that directory fails with `duplicate item named <world-name>`.
 
-### 1. Stage the WIT tree
+[Build-system integration](build-integration.md) shows how to run these steps from `build.zig`.
+
+## Example: a `wasi:cli` command
+
+This component exports `wasi:cli/run`, the function Wasmtime calls when it runs a component as a command.
+
+The commands below run from the root of this repository, after building the CLI as shown in [Getting started](getting-started.md).
+
+Start by copying the WASI 0.2.6 dependencies from a bundled example:
 
 ```sh
 mkdir -p tmp/hello-wasi
 cp -r examples/http-get/wit/deps tmp/hello-wasi/deps
 ```
 
-The fastest way to get the WASI dependencies is to copy them from a bundled example.
-Here we use the http-get example because it already has the full 0.2.6 dependency tree.
-
-### 2. Declare your world
-
-Create `tmp/hello-wasi/world.wit`:
+Declare the world in `tmp/hello-wasi/world.wit`:
 
 ```wit
 package demo:hellowasi;
@@ -75,11 +59,9 @@ world hello-wasi {
 }
 ```
 
-`include` pulls in every interface that the named world imports.
-So your component can use `wasi:cli/stdout`, `wasi:io/streams`, and the rest without listing each interface.
-The single `export` line lets Wasmtime call your `run` function.
+`include` brings in every interface that `wasi:cli/imports` imports, such as stdio, `wasi:io/streams`, the filesystem and sockets.
 
-### 3. Flatten and generate
+Flatten it and generate the bindings:
 
 ```sh
 wasm-tools component wit tmp/hello-wasi > tmp/hello-wasi-resolved.wit
@@ -87,24 +69,8 @@ wasm-tools component wit tmp/hello-wasi > tmp/hello-wasi-resolved.wit
   > tmp/hello-wasi/bindings.zig
 ```
 
-The flattened file is about 135 KB, mostly doc comments.
-The generated bindings come to about 230 KB.
-Most of that is `wasi:filesystem` and `wasi:sockets`, which
-`include wasi:cli/imports` pulls in, followed by the `wasi:io` stream
-API.
-
-Keep the resolved file *outside* the WIT package directory.
-Put it inside `tmp/hello-wasi/`, and the next `wasm-tools component
-embed` sees two declarations of `world hello-wasi`: one in `world.wit` and one in `resolved.wit`.
-
-The command then fails with `duplicate item named hello-wasi`.
-Keep generated files that duplicate WIT content outside the WIT source tree.
-
-### 4. Implement `run`
-
-`wasi:cli/run` is an interface with a single `run` function.
-In `wit_exports`, the interface becomes a nested struct named after its
-bare name (`run`), not the fully qualified WIT path:
+Then implement `run` in `tmp/hello-wasi/component.zig`.
+The exported interface becomes a struct in `wit_exports` named after its bare name, `run`:
 
 ```zig
 const std = @import("std");
@@ -127,24 +93,11 @@ pub const wit_exports = struct {
 };
 ```
 
-The generator emits names such as `bindings.run_run_result` and the
-`wasi_cli_stdout` / `wasi_io_streams` namespaces.
-It expects you to declare `wit_exports.run.run`.
+[Generated bindings](bindings.md) explains how WIT names map to Zig, and searching `bindings.zig` for a WIT name is the quickest way to find what it became.
 
-Need to check a name? Open `bindings.zig` after step 3.
-The type definitions are at the top, and the `wit_exports` reference and `export fn` block are near the bottom.
+`examples/http-get/component.zig` uses more of the `wasi:io` and `wasi:cli` APIs.
 
-You can also grep for a WIT identifier to find its Zig name.
-
-For a closer look at the bindings, see the guest in `examples/http-get/component.zig`.
-It uses the same wasi-io / wasi-cli APIs to stream a response body to stdout.
-
-### 5. Build and run
-
-The easiest way to build this is to wire it into `build.zig` with the http-get template.
-See [build-integration.md](build-integration.md).
-
-You can also build and run it manually:
+Finally, build and run it:
 
 ```sh
 zig build-exe -fno-entry -OReleaseSmall -target wasm32-freestanding -rdynamic \
@@ -164,16 +117,14 @@ wasmtime run tmp/hello-wasi/hello.component.wasm
 # => hello from zig
 ```
 
-`wasm-tools component embed` accepts either the directory or the
-flattened file.
-`--world demo:hellowasi/hello-wasi` names the world explicitly.
-You can leave it out when your package declares a single world, but
-spelling it out keeps the command working once you add a second one.
+`component embed` accepts either the WIT directory or the flattened file.
+`--world` is optional while your package declares a single world.
 
-## Generating bindings for just one interface
+## Bindings for a single interface
 
-If you only need types from one WIT interface, declare a tiny world that imports that interface.
-For example, you can use this to inspect UDP socket bindings without building a component.
+To get the types and imports of just one interface, declare a small world that imports it.
+
+For example, this generates the UDP socket bindings and what they depend on, without any of `wasi:cli` or `wasi:http`:
 
 ```sh
 mkdir -p tmp/udp
@@ -195,42 +146,12 @@ wasm-tools component wit tmp/udp > tmp/udp-resolved.wit
   > tmp/udp-bindings.zig
 ```
 
-The result includes:
+## Files that are already flattened
 
-- The UDP socket type.
-- IP address structs.
-- The network handle.
-- The `wasi:io/poll` pollable they depend on.
-- Host-import wrappers for every method.
+A WIT file that already contains every package it uses can go straight to `gen`.
 
-It doesn't include unrelated wasi-http or wasi-cli APIs.
+That includes the WIT that `wasm-tools component wit` prints for an existing component, and the two flattened WASI 0.3.3 files bundled with the examples: `examples/wasi-demo-p3/wit/cli.wit` (world `command`) and `examples/wasi-demo-p3/wit-http/http.wit` (world `service`).
 
-As in the previous section, the resolved file stays outside `tmp/udp/`.
-Otherwise the next `wasm-tools component wit tmp/udp` fails with
-`duplicate item named udp-only`.
-
-## Why interface-only WIT files do not work directly
-
-Pass an interface file to `gen`, and you'll get `WorldNotFound`.
-That includes files such as:
-
-- `deps/sockets/udp.wit`
-- `deps/io/streams.wit`
-
-The generator needs a world.
-WIT interface files declare interfaces; only world files declare worlds.
-
-If the file doesn't declare any worlds, the CLI lists its interfaces and suggests running `dump` on it.
-If it does declare worlds, the error lists those instead.
-
-Even a file that contains a world usually refers to other packages.
-Without flattening, `gen` fails with `error: UnknownInterface`, `UnknownWorld` or `UnknownType` as soon as the world reaches into another package.
-Always pass a world file that already inlines its dependencies, or the multi-package output of `wasm-tools component wit`.
-
-## What about WIT format conversion?
-
-`wasm-tools component wit` can also read and reprint a single multi-package WIT file.
-But if your WIT has no `deps/` tree and is already flattened, you can pass it straight to `gen`.
-That includes WIT from a component's `component-type` custom section.
-
-The intermediate `wasm-tools` call only resolves dependencies.
+`gen` needs a world, though.
+Passing it an interface file such as `deps/sockets/udp.wit` fails with `WorldNotFound`, and an unflattened world fails with `UnknownInterface`, `UnknownWorld` or `UnknownType` as soon as it reaches into another package.
+[Troubleshooting](troubleshooting.md) covers both errors.

@@ -1,17 +1,12 @@
 # Resources
 
-WIT resources let you work with per-instance state through opaque handles that the host manages.
-The constructor returns a fresh handle, and methods take it as their first argument.
-Whoever owns the handle drops it when they're done.
+A WIT resource is state that lives in your component, while the host refers to it through an opaque handle.
 
-The canonical ABI represents handles as `i32` indices in a table the host maintains.
-This page shows you how to implement a resource in Zig, what the generator produces, and which rules you need to follow.
+This page shows how to implement one in Zig, and the rules for handling resources you export or import.
 
 ## A working example
 
-`examples/resource/` defines a `counter` resource.
-It's the shortest end-to-end implementation in the repo.
-Here's the WIT:
+`examples/resource/` defines a `counter` resource:
 
 ```wit
 package demo:res@0.1.0;
@@ -30,7 +25,7 @@ world counts {
 }
 ```
 
-The Zig implementation is in `examples/resource/component.zig`:
+Here's the whole implementation, from `examples/resource/component.zig`:
 
 ```zig
 const std = @import("std");
@@ -71,154 +66,86 @@ pub const wit_exports = struct {
 };
 ```
 
-Build and run it:
+`zig build resource` builds it, and [Getting started](getting-started.md) shows how to run it with its Rust host.
 
-```sh
-zig build resource
-cargo build --release --manifest-path examples/resource/host/Cargo.toml
-./examples/resource/host/target/release/counts-host \
-  zig-out/wasm/counts.component.wasm
-```
+## What you write
 
-The host creates two counters and changes them through their methods.
-It checks that they hold 17 and 150, then drops both handles with `resource_drop`, which runs the Zig `destructor`.
+Each exported resource gets a struct inside its interface's struct in `wit_exports`, and the bindings look up these declarations by name:
 
-## The conventions
+- `pub const State`, whatever your resource holds.
+- `pub fn constructor(...) *State`, if the WIT declares a constructor, which allocates a new state and returns it.
+- One function per method, taking `self: *State` first.
+  Static functions don't take `self`.
+- `pub fn destructor(self: *State) void`, which frees the state.
 
-The generated bindings look up these declarations by name.
-`State` and one function per WIT member are required.
-`destructor` is optional.
+The destructor is optional, but without it nothing frees the state behind a dropped handle.
 
-- **`pub const State = struct { ... }`.** The concrete type your resource holds.
-  The generator uses `*State` as the Zig representation of the resource handle on the *guest side*.
-  The field layout is up to you.
-- **`pub fn constructor(...) *State`.** Allocates and returns a fresh `*State`.
-  The generated thunk turns that pointer into a resource handle by calling the host's `[resource-new]<resource>` import.
-  It returns the resulting `i32` handle across the boundary.
-- **`pub fn <method>(self: *State, ...)`.** A method takes its receiver as the first argument.
-  The canonical ABI passes the resource rep to the method thunk as its first core parameter, and the thunk converts it directly into your `*State` and calls your function.
-  Static methods have no `self` argument.
-- **`pub fn destructor(self: *State) void`.** The generated thunk calls this when an owning handle for the resource is dropped.
-  This is where you free the state.
+The host calls the constructor and gets a handle back.
+Each time it passes that handle to a method, the bindings turn it back into your `*State`.
+When the owner drops the handle, your `destructor` runs.
 
-Leave out `destructor`, and the resource still works, but you leak the state behind every dropped handle.
-You won't get a warning.
-
-## Why a `*State` pointer instead of a raw handle
-
-Component-model resources must round-trip through the canonical ABI's resource table.
-The host owns the handle.
-You own a pointer to the state.
-
-If you return your raw `*State` pointer as the constructor result, Wasmtime treats it as a handle index.
-That's usually an absurdly large integer.
-The next call then traps with `unknown handle index 1114112` or something similar.
-
-The generated bindings handle this for you.
-The `constructor` thunk calls `[resource-new]<counter>(<your *State as i32>)` to create a fresh handle and returns it to the host.
-
-For methods, the canonical ABI passes the rep, which contains your original `*State` bits, as the first core parameter.
-The thunk converts those bits back into the pointer.
-You write normal Zig pointer code, and the binding handles the bookkeeping.
-
-## Lifecycle
-
-The host calls the constructor, and you allocate a `State` and return its pointer.
-The thunk wraps it in a handle and gives that handle to the host.
-
-The host can then pass the handle to any resource method.
-Each method call goes through a thunk that recovers the `*State` and calls your function.
-
-Eventually, the owner drops the handle.
-On the host side, that's an explicit call: Wasmtime's `ResourceAny` isn't dropped automatically, so a Rust host must call `resource_drop`.
-Inside your component, you use the `drop` helper described below.
-
-The runtime then calls the generated `[dtor]<resource>` export, which calls your `destructor(self: *State)` to free the memory.
+On the host side, Wasmtime's `ResourceAny` isn't dropped automatically, so a Rust host has to call `resource_drop` on each handle.
 
 ## Handles to your own resource
 
-Constructors and method receivers are converted for you, but you can also pass a resource as a plain parameter or result.
-A `borrow<counter>` parameter arrives as `*State`, like `self` does.
-An `own<counter>` is a real handle (`types.counter`), and the interface struct in the bindings has helpers to work with it.
+You can also pass your resource as a plain parameter or result.
+A `borrow<counter>` parameter arrives as `*State`, just like `self`.
 
-Here `allocState` stands for your own allocation code:
+An `own<counter>` is a real handle of type `types.counter`, and the interface's `resources` namespace has the helpers to work with it:
 
 ```zig
-const helpers = bindings.demo_res_counters.resources.counter;
+const counters = bindings.demo_res_counters;
+const helpers = counters.resources.counter;
 
-pub fn create(value: u32) bindings.demo_res_counters.types.counter {
+pub fn create(value: u32) counters.types.counter {
     return helpers.new(allocState(value));
 }
 
-pub fn consume(c: bindings.demo_res_counters.types.counter) u32 {
+pub fn consume(c: counters.types.counter) u32 {
     const value = helpers.rep(c).value;
     helpers.drop(c);
     return value;
 }
 ```
 
+Here `allocState` stands for your own allocation code.
+`new` wraps a state in a new handle, `rep` gives you the state behind a handle, and `drop` drops the handle, which runs `destructor`.
+
 Handles aren't reference counted.
-Every handle `new` returns is an independent owner of its state, and dropping any one of them runs `destructor`.
+Every handle that `new` returns owns its state, and dropping any one of them runs `destructor`.
+So never call `new` twice for the same state, or you'll free it twice.
+If several handles must share one state, keep your own reference count in `State`.
 
-Create a second handle for a state that already has one, and you'll get a double free (or a use after free through the other handle).
-If several handles must share one state, keep your own reference count in `State` and free only when it reaches zero.
+When the world exports the interface under a name, as in `export main: counters;`, the helpers live in `resources_<name>` instead, such as `bindings.demo_res_counters.resources_main.counter`.
 
-When the world exports the interface under a name (`export main: counters;`), the helpers live in `resources_<name>` instead (`resources_main.counter`).
-There's one namespace per export because each export has its own handle table.
+When the world also imports the same interface without a name (`import counters;`), these helpers aren't generated.
+A `borrow<counter>` parameter then arrives as a plain `types.counter` instead of `*State` (see [limitations.md](limitations.md)).
 
-You don't get these helpers when the world also imports the same interface:
+## Resources you import
 
-- `import counters; export counters;`
-- `import counters; export main: counters;`
+An imported resource is an `enum(u32) { _ }` handle that the host created.
+You can pass it to imports, store it in records and return it, but never make up a handle value.
 
-In that case, only constructors and method receivers get the conversion.
+Its constructor, methods and static functions live in `bindings.<iface>.resources.<res>`.
+The constructor is called `new`, each method takes the handle as its first argument, and `drop` releases a handle you own.
+For example, with WASI 0.3 `wasi:http`, where `req` is a request handle you own:
 
-## Resources you import vs. resources you export
+```zig
+const request = bindings.wasi_http_types.resources.request;
 
-This page covers resources that your component *exports*, which means you implement them.
-Resources you *import*, which are typed in a `use` clause or parameter type, appear as opaque `enum(u32) { _ }` handles in your code.
+const path = request.get_path_with_query(req);
+request.drop(req);
+```
 
-You can:
+A `borrow<T>` of an imported resource that your export receives is only valid during the call.
 
-- Receive them as arguments.
-- Pass them to other imports.
-- Store them in records.
+The bindings drop it once your function returns, so don't keep it around, and don't drop it yourself.
 
-You can't dereference them, and you shouldn't invent handle values.
-The host created them and will drop them.
+The [state-machine form](bindings.md#typed-state-machine-form) of an async export is the exception, because there you have to drop borrows yourself.
 
-If you import a resource with methods, they appear in a `bindings.<interface>.resources.<resource>` namespace.
-For example, a file handle provided by the host might have these methods:
+Async methods of imported resources block like any other async import, and they also get a `Call` struct for starting them without waiting.
+Methods whose signature mentions a `stream<T>` or `future<T>` get an intrinsics namespace.
+Both are described in [bindings.md](bindings.md#calling-an-import-from-your-code), and the namespaces are listed under [stream and future intrinsics](bindings.md#stream-and-future-intrinsics).
 
-- `read`
-- `write`
-- `close`
-
-Each method takes the handle as its first argument.
-That namespace also has a `drop` helper for handles you own.
-The wasi:http guest in `examples/http-get/` is the largest example, with ten imported resources.
-
-A `borrow<T>` of an imported resource that your export receives is only valid for the duration of the call.
-The generated thunk drops it after your function returns, as the canonical ABI requires, so don't keep it around.
-
-The one exception is the state-machine form of an async export.
-The thunk can't know when you're done, so drop each borrowed parameter yourself before calling `taskReturn`.
-
-## Async and streams
-
-Async methods on *imported* resources work like any other async import: the wrapper blocks until the host completes the call.
-WASI 0.3 relies on this heavily.
-These methods are `async func`s:
-
-- Most `wasi:filesystem` descriptor methods.
-- TCP `connect`.
-- UDP `send` / `receive`.
-
-The `wasi3` convenience module calls them in the `wasi-demo-p3` example.
-
-Methods of *imported* resources whose signatures mention `stream<T>` or `future<T>` also get the per-function intrinsics namespaces described in [bindings.md](bindings.md).
-Their namespace is `bindings.<interface>.resources.<resource>.intrinsics_<method>`, named after the WIT method even when the method itself got an `_` suffix (a constructor's is `intrinsics_constructor`).
-Members of resources you export don't get them yet.
-
-Async methods on resources you *export* are currently lifted as plain synchronous functions.
+On resources you export, async methods are still lifted as plain synchronous functions, and members don't get stream or future intrinsics yet.
 See [limitations.md](limitations.md).

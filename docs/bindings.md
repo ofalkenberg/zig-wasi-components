@@ -1,66 +1,47 @@
 # Generated bindings
 
-Everything `zig_wasi_components gen` generates lives in a single Zig file.
-By convention, that file is `bindings.zig`.
+`zig_wasi_components gen <wit-file> <world>` prints a single Zig file to stdout, which you usually save as `bindings.zig`.
 
-Here's what's in that file, what your code needs to provide, and how every
-WIT type maps to Zig.
+This page covers what's in it, what your code has to provide, and how WIT types map to Zig.
+
+Don't edit that file by hand.
+Regenerate it whenever the WIT changes.
 
 ## File layout
 
-You rarely need to read the generated file, but it helps to know where
-things are.
-From top to bottom:
+Each imported interface gets a struct named after its full path, so `wasi:cli/stdout` becomes `bindings.wasi_cli_stdout`.
 
-1. **A header** naming the source package and world.
-   Any edits you make by hand are lost the next time you regenerate.
-2. **World-level types**, plus named aliases for composite types in
-   your export signatures (see [synthetic types](#synthetic-result-types)
-   below).
-3. **One struct per imported interface**, named after its full path:
-   `wasi:cli/stdout` becomes `bindings.wasi_cli_stdout`.
-   It contains the interface's `types`, its `resources` helpers, and a Zig
-   wrapper for each function.
-   An exported interface that defines types or resources gets a struct
-   too, containing just those.
-4. **`bindings.imports`**, with a wrapper for each function the world
-   imports directly.
-5. **The glue you never call**: `cabi_realloc`, one `export fn` per
-   exported function, and the `cabi_post_*` hooks the host calls after
-   reading each result.
-   Each `export fn` lifts the canonical-ABI arguments into Zig types,
-   calls your function in `wit_exports`, and lowers the result.
+It holds the interface's `types`, a `resources` namespace for its resources, and a Zig wrapper for each function.
 
-Resource types are opaque handles, `enum(u32) { _ }`, in the interface's
-`types` (for example `bindings.demo_res_counters.types.counter`).
-The matching `resources.counter` namespace has the helpers:
+An inline interface, or one imported under a name like `import users: store;`, uses that name instead (`bindings.users`).
 
-- For a resource you import: the constructor, methods, and `drop`.
-- For one you export: `new`, `rep`, and `drop`.
+Functions the world imports directly live in `bindings.imports`.
+An exported interface that defines types or resources gets a struct too, holding just those.
 
-See [resources.md](resources.md).
+The rest of the file is glue for the host, which you never call yourself.
+
+Doc comments from the WIT carry over to the generated types and wrappers, so your editor shows them.
+The exception is functions the world imports directly, which lose theirs.
 
 ### When two names collide
 
-WIT keeps interfaces, imports, exports and world types apart, but in Zig they all end up in the same file, where `-`, `:` and `/` all turn into `_`.
+WIT keeps interfaces, imports, exports and world types apart, but in Zig they all share one file, where `-`, `:` and `/` turn into `_`.
+
 So `import t-dep-api: interface { ... }` and `import t:dep/api;` would both want to be `bindings.t_dep_api`.
 
-When that happens, the first one keeps the name and the next one gets `__2` (then `__3`, and so on).
-Here, the inline interface becomes `bindings.t_dep_api__2`.
+The first one keeps the name, and the next ones get `__2`, `__3`, and so on.
 
-The order is fixed.
-Exported functions come first, because the host finds them by name.
-Then come `bindings.imports`, interfaces in file order, imports before exports, world types, and finally the result aliases and stream intrinsics.
+Interfaces from packages are named before inline and named ones, so here the inline interface becomes `bindings.t_dep_api__2`.
 
-For example, if a world imports and exports an inline interface called `api`, you call the import through `bindings.api`, and the export's types live in `bindings.api__2`.
+Imports are named before exports.
+If a world imports and exports an inline interface called `api`, you call the import through `bindings.api` and find the export's types in `bindings.api__2`.
 You still implement the export as `wit_exports.api`.
 
-Most worlds never run into this, since a name only changes when it would clash.
-The generated code's own parameters and locals all start with `_`, which no WIT name can, so they never get in the way.
+When in doubt, search the generated file for the name.
 
 ## The `wit_exports` contract
 
-Your code must export a single declaration:
+The root source file of your component, the one you compile into the wasm module, must declare this:
 
 ```zig
 pub const wit_exports = struct {
@@ -68,122 +49,84 @@ pub const wit_exports = struct {
 };
 ```
 
-This declaration must be visible from the root source file, the file you
-pass as the wasm exe entry point.
-The generated bindings find it through `@import("root").wit_exports`.
+The bindings find it through `@import("root").wit_exports`, and they don't see anything else in your file.
 
-Here's how WIT export names map to Zig function names:
+Names follow a few rules:
 
-- WIT hyphens become Zig underscores: `format-greeting` becomes
-  `format_greeting`.
-- Functions in an exported interface go inside a struct named after
-  the interface: `export wasi:cli/run@0.2.6;` expects
-  `wit_exports.run.run`.
-  If two exported interfaces share a name, like `t:a/api` and `t:b/api`, both use their full id instead: `wit_exports.t_a_api` and `wit_exports.t_b_api`.
-- Method-receiver functions on resources go inside a nested struct.
-  `interface counters { resource counter { increment: func(); } }`
-  expects `wit_exports.counters.counter.increment(self: *State)`.
-- The `wit_exports.<iface>.<resource>.constructor(...)` function
-  returns a `*State`.
-  The generated code turns it into a handle for the host, and turns
-  the handle back into your `*State` for every method call.
+- WIT hyphens become underscores everywhere, so `format-greeting` is `format_greeting`.
+- Functions of an exported interface go in a struct named after the interface: `export wasi:cli/run@0.2.6;` expects `wit_exports.run.run`.
+  An interface exported under a name, as in `export main: counters;`, uses that name instead (`wit_exports.main`).
+- If two exported interfaces share a name, like `t:a/api` and `t:b/api`, both use their full path: `wit_exports.t_a_api` and `wit_exports.t_b_api`.
+- A resource gets its own struct inside its interface's struct, such as `wit_exports.counters.counter`, holding a `State` type, the constructor, the methods and an optional destructor.
   See [resources.md](resources.md).
-
-The generated bindings don't see anything else in your root file,
-including helpers, allocators, and comptime blocks.
 
 ## The required comptime pull-in
 
-Every Zig component built against generated bindings needs this line:
+Every component needs this in its root file:
 
 ```zig
-comptime { _ = bindings; }
+comptime {
+    _ = bindings;
+}
 ```
 
-Nothing in your code references `bindings.zig` otherwise, because
-nothing in `wit_exports` *calls* the thunks.
-Those wrappers only exist for the wasm import/export side.
-
-Without the pull-in, Zig never compiles the file, and the resulting
-core module exports nothing but its memory and stack pointer.
+Your code never calls the export thunks, so without this line Zig never compiles `bindings.zig`.
+The core module then has nothing for the host to call.
 
 ## WIT to Zig type mapping
 
-This is the complete mapping, and the generator handles it in both
-directions.
-Any type in the table can appear in:
+The mapping works in both directions, in every position WIT allows: parameters, results, record fields, variant payloads and list elements.
 
-- a parameter
-- a return type
-- a record field
-- a variant payload
-- a list element
-
-| WIT                                | Zig                                              | Notes                                                                                                                                                                     |
-| ---------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bool`                             | `bool`                                           |                                                                                                                                                                           |
-| `s8` `s16` `s32` `s64`             | `i8` `i16` `i32` `i64`                           |                                                                                                                                                                           |
-| `u8` `u16` `u32` `u64`             | `u8` `u16` `u32` `u64`                           |                                                                                                                                                                           |
-| `f32` `f64`                        | `f32` `f64`                                      |                                                                                                                                                                           |
-| `char`                             | `u21`                                            | Unicode scalar value. Incoming values are checked (surrogates and values past `0x10FFFF` trap); outgoing ones are not.                                                    |
-| `string`                           | `[]const u8`                                     | UTF-8. Memory in the canonical-ABI arena.                                                                                                                                 |
-| `list<T>`                          | `[]const T`                                      | Slice. Memory in the canonical-ABI arena.                                                                                                                                 |
-| `list<T, N>`                       | `[N]T`                                           | Fixed-length, by-value array.                                                                                                                                             |
-| `tuple<A, B, ...>`                 | `struct { A, B, ... }`                           | Anonymous tuple struct.                                                                                                                                                   |
-| `map<K, V>`                        | `[]const struct { K, V }`                        | Pair slice. This is the canonical `list<tuple<K, V>>` despecialization. All pairs are passed through. The consumer applies the spec's duplicate-key rule (last one wins). |
-| `option<T>`                        | `?T`                                             | Zig nullable.                                                                                                                                                             |
-| `result<T, E>`                     | `union(enum) { ok: T, err: E }`                  | Named per-function in export signatures (e.g. `safe_divide_result`). Import wrappers use the anonymous union.                                                             |
-| `result<_, E>`                     | `union(enum) { ok: void, err: E }`               | Same shape with empty ok arm.                                                                                                                                             |
-| `result<T, _>`                     | `union(enum) { ok: T, err: void }`               | Same shape with empty err arm.                                                                                                                                            |
-| `record { x: u32, y: u32 }`        | `struct { x: u32, y: u32 }`                      | Field order preserved; hyphens in names become underscores.                                                                                                               |
-| `variant { a, b(u32), c(string) }` | `union(enum) { a: void, b: u32, c: []const u8 }` |                                                                                                                                                                           |
-| `enum { red, green, blue }`        | `enum(u8) { red, green, blue }`                  | Backing width is the smallest that fits.                                                                                                                                  |
-| `flags { read, write, exec }`      | `bitpack struct(u8) { read: bool, ... }`         | Backing width chosen to fit. Older Zig versions use `packed`. Max 32 labels.                                                                                              |
-| `resource foo` (imported)          | `enum(u32) { _ }`                                | Opaque handle. Methods live in an interface-named namespace.                                                                                                              |
-| `resource foo` (exported)          | `enum(u32) { _ }`                                | Same handle type. Your `*State` appears in method receivers, `borrow<foo>` parameters and the constructor's return. See [resources.md](resources.md).                     |
-| `own<foo>`                         | `foo` (the handle enum)                          | Same Zig type as the bare resource name. For a resource you export, convert with `<iface>.resources.foo.new/rep/drop` (`resources_<name>` for a named export).            |
-| `borrow<foo>`                      | `foo`, or `*State` if you export `foo`           | A borrow of your own resource arrives as its state. Borrows of imported resources are dropped by the thunk once your function returns.                                    |
-| `stream<T>` `future<T>`            | `abi.Stream`, `abi.Future`                       | 4-byte handle. Imports and async exports that mention one get per-payload operations. See the intrinsics section below.                                                   |
-| `error-context`                    | `abi.ErrorContext`                               | Opaque 4-byte handle.                                                                                                                                                     |
+| WIT                                | Zig                                              | Notes                                                               |
+| ---------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------- |
+| `bool`                             | `bool`                                           |                                                                     |
+| `s8` `s16` `s32` `s64`             | `i8` `i16` `i32` `i64`                           |                                                                     |
+| `u8` `u16` `u32` `u64`             | `u8` `u16` `u32` `u64`                           |                                                                     |
+| `f32` `f64`                        | `f32` `f64`                                      |                                                                     |
+| `char`                             | `u21`                                            | An incoming surrogate or value past `0x10FFFF` traps.               |
+| `string`                           | `[]const u8`                                     | UTF-8. See [memory](#memory).                                       |
+| `list<T>`                          | `[]const T`                                      | See [memory](#memory).                                              |
+| `list<T, N>`                       | `[N]T`                                           | Passed by value.                                                    |
+| `tuple<A, B, ...>`                 | `struct { A, B, ... }`                           |                                                                     |
+| `map<K, V>`                        | `[]const struct { K, V }`                        | Duplicate keys are passed through. The spec says the last one wins. |
+| `option<T>`                        | `?T`                                             |                                                                     |
+| `result<T, E>`                     | `union(enum) { ok: T, err: E }`                  | Export signatures use a [named alias](#synthetic-result-types).     |
+| `result<_, E>`                     | `union(enum) { ok: void, err: E }`               |                                                                     |
+| `result<T, _>`                     | `union(enum) { ok: T, err: void }`               |                                                                     |
+| `record { x: u32, y: u32 }`        | `struct { x: u32, y: u32 }`                      | Same field order.                                                   |
+| `variant { a, b(u32), c(string) }` | `union(enum) { a: void, b: u32, c: []const u8 }` |                                                                     |
+| `enum { red, green, blue }`        | `enum(u8) { red, green, blue }`                  | `u8`, `u16` or `u32`, whichever fits.                               |
+| `flags { read, write, exec }`      | `bitpack struct(u8) { read: bool, ... }`         | Up to 32 labels.                                                    |
+| `resource foo`, `own<foo>`         | `foo`, an `enum(u32) { _ }` handle               | See [resources.md](resources.md).                                   |
+| `borrow<foo>`                      | `foo`, or `*State` if you export `foo`           | See [resources.md](resources.md).                                   |
+| `stream<T>`, `future<T>`           | `abi.Stream`, `abi.Future`                       | Handles. See [the intrinsics](#stream-and-future-intrinsics).       |
+| `error-context`                    | `abi.ErrorContext`                               | Opaque handle.                                                      |
 
 ### Synthetic result types
 
-When an exported function returns an `option`, `result` or `tuple`
-(or a list or map of results), the generator gives the return type a
-name: `<function_name>_result`.
-Parameters of those kinds get `<function_name>_<param_name>`.
+When an exported function returns an `option`, a `result`, a `tuple`, or anything that contains a `result`, written inline in the signature, the bindings give that type a name: `<function>_result`.
 
-Inside an exported interface, the interface name goes first, as in
-`run_run_result`.
-Records and variants already have names, so they don't need one.
+Parameters of those kinds get `<function>_<param>`, and inside an exported interface the interface name comes first, as in `run_run_result`.
 
 ```wit
 export safe-divide: func(a: u32, b: u32) -> result<u32, string>;
 ```
 
 ```zig
-pub const safe_divide_result = union(enum) { ok: u32, err: []const u8 };
-
-pub fn safe_divide(a: u32, b: u32) safe_divide_result {
-    // ...
+pub fn safe_divide(a: u32, b: u32) bindings.safe_divide_result {
+    if (b == 0) return .{ .err = "division by zero" };
+    return .{ .ok = a / b };
 }
 ```
 
-Zig gives every `union(enum)` declaration its own type, so use the alias
-to match the return type the bindings expect.
-It also makes your code easier to read.
+Use the alias rather than spelling out the union.
+Zig makes every `union(enum)` declaration a distinct type, so your own copy wouldn't match the one the bindings expect.
 
-### Doc comments
-
-Doc comments from the WIT (`/// ...`) carry over to the generated
-types and import wrappers, so they show up in your editor.
-Doc comments on functions the world imports directly
-(`import log: func(...)`) are still lost.
-Other comments don't carry over.
+Methods of exported resources are the exception: they don't get aliases, so declare the return type yourself, such as `union(enum) { ok: u32, err: []const u8 }`.
 
 ## Calling an import from your code
 
-Call imports through the generated `bindings.imports` namespace:
+Call imports through their wrappers, which take and return plain Zig types:
 
 ```zig
 const bindings = @import("bindings");
@@ -196,65 +139,91 @@ pub const wit_exports = struct {
 };
 ```
 
-The wrapper functions in `imports` take Zig types, so that's what you
-pass in.
-The wrapper handles canonical-ABI lowering, then lifts the host's result
-back to Zig types.
+An `async func` import looks the same from your code, because its wrapper blocks until the host is done.
 
-`async func` imports work the same way and block until they're done.
-The wrapper lowers the call through `[async-lower]`.
-If the host doesn't finish immediately, the wrapper parks the subtask in
-a waitable-set and waits for the result.
+To start an async call without waiting for it, for example so you can cancel it later, use the `intrinsics_<name>.Call` struct next to the wrapper.
+Async methods and static functions of imported resources get one too.
 
-From your code, an async import is just a function call.
+`call.start(args)` issues the call and returns an `abi.SubtaskResult`, and `abi.awaitSubtask` waits for it and drops the subtask.
+With the `clock.tick` import of `examples/async-basic`:
 
-A few member names belong to the generated namespaces:
+```zig
+var call: bindings.demo_asyncdemo_clock.intrinsics_tick.Call = .{};
+const started = call.start(value);
+// ... other work ...
+if (abi.awaitSubtask(started) == .returned) {
+    std.log.info("tick returned {d}", .{call.result()});
+}
+```
 
-- `types`, `resources`, and `intrinsics_*` inside an interface
-- `drop` inside a resource
-- `new` inside a resource that has a constructor
+The host writes the results into the struct, so keep it at the same address, and keep borrowed string and list arguments alive, until the subtask is over.
 
-An import whose WIT name would take one of them gets an `_` appended,
-so `types: func()` is called as `bindings.<iface>.types_()`.
+`call.result()` is only valid once the status is `.returned`, and calling it again returns the same value.
+Functions that return nothing don't have one.
+After that, the struct can start another call.
 
-A `[]const u8` or `[]const T` returned from an import lives in the
-`cabi_realloc` arena, like the arguments your exports receive.
-The arena is reset once the last export call in flight completes, so
-these slices stay valid until your export returns.
-Copy anything you want to keep across calls.
+To cancel a call that hasn't returned yet, call `abi.cancelSubtask(started.subtask)`, then release it with `abi.dropSubtask(started.subtask)`.
 
-## Returning strings and lists
+`cancelSubtask` returns the final status, which is still `.returned` if the call finished first, and only then does `result()` have a value.
 
-When an export returns a string, a list, or anything else that doesn't
-fit in a single value, the thunk writes the result into a small
-static buffer and hands its address to the host.
-For a string or list, that buffer holds a pointer to the memory your
-function returned, and the host reads it after your function is done.
+When an argument is a list that Zig and the canonical ABI lay out differently, such as a list of records, `start` passes a converted copy.
+`start` frees it right away when the callee has already read it, which is the usual case.
 
-So that memory must outlive the call.
+When `start` returns `.starting`, the copy stays until `result()` or the next `start`.
+If neither will happen, because the function returns nothing or the call was canceled, call `call.releaseArguments()` once the subtask is over.
+
+A few member names are taken by the generated namespaces: anything starting with `intrinsics_`, `types` and `resources` inside an interface, and `drop` (plus `new`, when there's a constructor) inside a resource.
+
+A WIT function with one of those names gets an `_` appended, so `types: func()` is called as `bindings.<iface>.types_()`.
+
+## Memory
+
+### Arguments and import results
+
+Strings and lists that your exports receive, and the ones that imports return, are allocated by `cabi_realloc`.
+
+Arguments are freed when your export returns, or when an async export's task exits.
+Import results stay until no export call is in flight anymore.
+Copy anything you want to keep longer.
+
+A long-running export that keeps calling imports can hold on to a lot of memory before it returns.
+Once you've copied an import result, `abi.realloc_state.release(slice)` frees it right away.
+
+`abi.realloc_state.releaseValue(value)` does the same for every string and list inside a lifted value.
+
+### Choosing the allocator
+
+`cabi_realloc` and the caches of the WASI convenience modules use `std.heap.wasm_allocator`.
+
+To use another allocator, declare `wit_allocator` in the root source file of your component:
+
+```zig
+var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+pub const wit_allocator = debug_allocator.allocator();
+```
+
+It has to be known at compile time, because the host calls `cabi_realloc` to pass arguments before any of your code runs.
+
+Results can be released in any order, so pick an allocator that frees any allocation, not only the latest one.
+That rules out `FixedBufferAllocator` and `ArenaAllocator`.
+
+### Returning strings and lists
+
+The host reads the memory you return after your function is done, so it must outlive the call.
 Return static data or allocated memory, never a slice of a local array.
 
-Once the host has copied the result, it calls `cabi_post_<name>`.
-That hook frees the call's arguments and import results, but it knows
-nothing about the memory your function returned.
-If you allocated it with `std.heap.wasm_allocator`, nothing frees it
-for you.
-
-Reuse a buffer, or free the previous result at the start of the next
-call.
+Nothing frees that memory for you.
+If you allocate it, for example with `std.heap.wasm_allocator`, either reuse one buffer across calls or free the previous result at the start of the next call.
 
 ## Async exports: eager vs. state-machine
 
-Async exports come in two flavors.
-The bindings pick one per export, depending on whether your
-`wit_exports` declaration is a function or a struct.
+An `async func` export can take one of two forms.
+The bindings pick one per export, depending on whether your declaration in `wit_exports` is a function or a struct.
 
 ### Eager fn form
 
 This is the default.
-Write the export as a plain function that returns the result type.
-The bindings call it and send the result to the host as soon as it
-returns.
+Write the export as a plain function that returns its result, and the bindings send the result to the host as soon as it returns:
 
 ```zig
 pub const wit_exports = struct {
@@ -266,32 +235,22 @@ pub const wit_exports = struct {
 };
 ```
 
-If your export produces a `stream<T>` or `future<T>`, it may need to
-keep the writable end alive until the host drains it.
-Register a cleanup closure with `abi.async_cleanup.schedule(set, fn, ctx)`
-from inside the function.
+If the function hands out a `stream<T>` or `future<T>`, it may need to keep the writable end alive until the host has read it.
+To do that, register a cleanup with `abi.async_cleanup.schedule(set, cleanup, ctx)` before returning.
+The cleanup runs when the waitable set `set` fires, and it can call `schedule` again to wait for another step.
 
-The generated `[callback]` runs the closure when the waitable-set fires.
-It then re-evaluates `lift_outcome()`, so the closure can chain another step.
+Concurrent calls can interleave inside one instance, as when `wasmtime serve` handles several requests at once.
 
-`ctx` is an opaque pointer passed back to the closure.
-Concurrent tasks can interleave inside one instance.
-For example, `wasmtime serve` can handle simultaneous requests.
+Keep everything the cleanup touches behind `ctx`, usually in a small heap allocation that the cleanup frees, and never in globals.
 
-Everything the cleanup touches must live behind `ctx`, usually in a
-small heap allocation that the closure frees.
-Don't use file-scope globals.
-
-See `examples/wasi-demo-p3/http-check.zig` for the pattern.
-That example also delivers a response-trailers future with `abi.FutureDelivery`.
+`examples/wasi-demo-p3/http-check.zig` shows the pattern, including a future delivered with `abi.FutureDelivery`.
 
 ### Typed state-machine form
 
-Use this form when an export needs multiple steps or an explicit
-per-task state struct, or when `task.return` must run somewhere other
-than the function's natural return.
-Write the export as a struct.
-This one comes from `examples/async-basic/component.zig`:
+Use this form when an export needs several steps or its own per-call state, or when it must hand its result to the host before it's done.
+
+Write the export as a struct with a `State` type, a `start` function and a `step` function.
+Here's an excerpt from `examples/async-basic/component.zig`:
 
 ```zig
 const abi = @import("zig_wasi_components").abi;
@@ -332,95 +291,66 @@ pub const wit_exports = struct {
 ```
 
 The bindings keep one `State` per call in flight.
-`start` runs when the call begins, and `step` runs each time the
-waitable set you're waiting on fires.
-Return:
+`start` runs when the call begins, and `step` runs each time the waitable set you're waiting on fires, or after a `.yield`.
 
-- `.{ .wait = set }` to keep waiting
-- `.yield` to let other tasks run
-- `.exit` when you're done
+Both return an `abi.Step`: `.{ .wait = set }` to keep waiting, `.yield` to let other tasks run, or `.exit` when you're done.
 
 Call `taskReturn` with the result whenever it's ready.
-For a stream, that's usually in `start`, so the host can attach a
-reader before you wait for the write to finish.
-Its parameter can be `anytype`, or spelled out as
-`*const fn (R) void`.
+For a stream, that's usually in `start`, so the host can attach a reader before you wait for the write to finish.
+
+Its type can be `anytype`, or spelled out as `*const fn (R) void` (`*const fn () void` when the function returns nothing).
+
+In this form, the bindings can't tell when you're done with a `borrow<T>` parameter of an imported resource.
+Drop each one yourself with `bindings.<iface>.resources.<res>.drop` before calling `taskReturn`.
+
+Up to 16 calls can be in flight at once for each `State` type, and up to 16 cleanups can be pending across all eager exports.
+Going over either limit panics.
+
+An export can't mix the two forms, so never call `abi.async_cleanup.schedule` from `start` or `step`.
 
 ## Stream and future intrinsics
 
-The canonical ABI ties stream and future operations to the function
-where they appear.
-Each `canon stream.read` and related intrinsic is declared per function
-and per occurrence.
-Link names look like `[stream-new-0]<fn>`.
+Every function whose signature mentions a `stream<T>` or `future<T>` gets a namespace with typed operations for it.
+That covers imported functions and imported resource methods, sync or async, and async exports.
+Synchronous exports and members of resources you export don't get one yet (see [limitations.md](limitations.md)).
 
-The generator creates every intrinsic for each imported function or
-imported resource method whose signature mentions a `stream<T>` or
-`future<T>`, sync or async, and for each async export.
-WASI 0.3 uses the sync import case heavily, for example
-`read-via-stream: func() -> tuple<stream<u8>, future<...>>`.
-Synchronous exports and the methods of resources you export don't get
-intrinsics yet.
+The namespace sits next to the function:
 
-See [limitations.md](limitations.md).
+- interface imports: `bindings.<iface>.intrinsics_<fn>`, such as `bindings.wasi_cli_stdout.intrinsics_write_via_stream`
+- functions the world imports directly: `bindings.imports.intrinsics_<fn>`
+- imported resource methods: `bindings.<iface>.resources.<res>.intrinsics_<method>`, named after the WIT method even when the method itself got an `_` suffix (a constructor's is `intrinsics_constructor`)
+- async exports: `bindings.intrinsics_<full_export_path>`, such as `intrinsics_demo_asyncdemo_kit_0_3_0_greet`, or `bindings.intrinsics_<fn>` for a function the world exports directly
 
-You'll find the intrinsics in a namespace next to the function's wrapper:
+Inside, each stream or future in the signature gets its own sub-namespace, numbered across parameters and results: `stream0`, `future1`, and so on.
+Each one contains:
 
-- interface imports: `bindings.<iface>.intrinsics_<fn>`, where
-  `<iface>` is the mangled name such as `wasi_cli_stdout`
-- functions the world imports directly:
-  `bindings.imports.intrinsics_<fn>`
-- imported resource methods:
-  `bindings.<iface>.resources.<res>.intrinsics_<method>`
-- async exports: a file-scope `bindings.intrinsics_<full_export_path>`
-  (e.g. `intrinsics_demo_asyncdemo_kit_0_3_0_greet`), or
-  `bindings.intrinsics_<fn>` for a function the world exports directly
+- `T`, the payload type (`void` for a bare `stream` or `future`).
+- `new()`, which creates a fresh pair of `readable` and `writable` ends.
+- `read`, `write`, `readAsync` and `writeAsync`.
+  Reads take a `[]T` and writes a `[]const T`, or a `*T` and `*const T` for a future.
+  They exist when there's no payload, or when it's a bool, integer, float, char, enum, flags or handle, because only those have the same layout in Zig and in the canonical ABI.
+- `readRaw`, `writeRaw`, `readRawAsync` and `writeRawAsync`, which always exist.
+  They take the address of a buffer in canonical layout, plus an element count for a stream.
+  For strings, records and other compound payloads, size that buffer with `elem_size` and `elem_align`, and convert each element with `lift(base)` and `lower(value, base)`.
+  `lift` converts lists inside the element in place, so lift each element only once.
+- `cancelRead`, `cancelWrite`, their `Async` variants, `dropReadable` and `dropWritable`.
 
-Inside, each stream or future occurrence in the signature gets a
-`streamN` or `futureN` sub-namespace, for example `stream0` and `future1`.
-They're numbered across parameters and results.
-Each namespace contains:
+Every copy returns an `abi.CopyOutcome`.
+`.done` carries how many elements were copied (`progress`), which can be fewer than you asked for, and a `result` that tells you if the other end was dropped.
+`.blocked` means an async copy is still in flight.
 
-- `T`: the payload type (`void` for a bare `stream` or `future`)
-- `elem_size`, `elem_align`: the payload's *canonical* layout, emitted
-  only when there's a payload
-- `new() Ends`: creates a fresh readable/writable pair
-- `read` / `write` / `readAsync` / `writeAsync`: typed wrappers.
-  Reads take `[]T` or `*T`, writes take `[]const T` or `*const T`.
-  They're generated **only for scalar payloads**, whose Zig and canonical layouts are bit-identical:
+Keep the buffer of a blocked copy alive until its completion event arrives.
+A single copy moves at most `abi.max_copy_len` elements (2^28 - 1), and the helpers cut longer buffers down to that length.
 
-  - bools
-  - ints
-  - floats
-  - char
-  - enums
-  - flags
-  - handles
+For the common loops, `abi` has generic helpers that take one of these namespaces as a comptime parameter: `abi.streamWriteAll(ns, writable, data)`, `abi.streamDrainBytes(ns, gpa, readable, max)` and `abi.futureAwait(ns, readable)`.
 
-- `readRaw` / `writeRaw` / `readRawAsync` / `writeRawAsync`: raw
-  address-based variants that are always generated.
-  Pair them with `lift(base)` or `lower(value, base)` (present when there's a
-  payload) to move compound payloads through a canonical-layout staging buffer.
-  Examples include:
+Be careful with the writable end of a future.
+It must deliver its value, or see the reader drop its end, before you drop it, and `cancelWrite` traps when no write is in flight.
 
-  - strings
-  - records
-  - payload-carrying variants
+Cancelling a pending write and then dropping the end doesn't work either: if the cancel wins, the drop traps.
 
-- `cancelRead` / `cancelWrite` / `dropReadable` / `dropWritable`
+`abi.FutureDelivery(ns)` gets this right for you.
+`start(writable, value)` parks the write, then `finish()` waits for it to complete and drops the end.
+If your own waitable set has already seen the write complete, call `reap()` instead.
 
-For common pump loops, `abi` has helpers that work with any bindings.
-They take one of these namespaces as a comptime parameter:
-
-- `abi.streamWriteAll(ns, writable, data)`
-- `abi.streamDrainBytes(ns, gpa, readable, max)`
-- `abi.futureAwait(ns, handle)`
-
-The `wasi3` convenience module is built on these helpers and the raw
-intrinsics.
-
-## What `gen` does not emit
-
-A few parts of the canonical ABI aren't covered yet.
-The main one is stream and future operations for synchronous exports.
-The full list, with workarounds, is in [limitations.md](limitations.md).
+The pending write points into the struct, so don't move it between `start` and `finish` or `reap`.

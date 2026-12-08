@@ -1,204 +1,181 @@
 # Troubleshooting
 
-These are the errors you're most likely to hit, with a plain English explanation and a concrete fix for each.
-The first section covers code generator errors, the second covers `wasm-tools` errors, and the third covers Wasmtime and Rust host runtime failures.
+Find the error message you got below.
+Each entry says what it means and how to fix it.
 
 ## Code generator errors
 
 ### `error: world '<name>' not found in <file>`
 
-The world name you passed doesn't appear in the file.
-The CLI prints the full list of worlds immediately after the error, or the list of interfaces if there are no worlds.
-That lets you see what's available.
+The world you passed to `gen` isn't declared in that file.
+Right after the error, the CLI lists the worlds the file does declare, or its interfaces if it has none.
 
-There are two common causes:
-
-- **The argument is a namespaced path.** WIT worlds are referenced externally as `pkg:name/world`, but `gen` takes the bare identifier.
-  Pass just `world`.
-- **The file has only interfaces.** Interface files aren't worlds.
-  Use `dump` to inspect the file.
-  Then write a world that imports the interface, or pick a file that already declares one.
+Pass the bare world name, like `client` rather than `demo:httpget/client`.
+If the file only contains interfaces, write a small world that imports the one you want, as shown in [Working with WASI worlds](wasi.md).
 
 ### `error: MissingArgument`
 
-`dump` needs a file, and `gen` needs a file and a world name.
-Check the command line you ran.
+`dump` needs a WIT file, and `gen` needs a WIT file and a world name.
 
 ### `error: UnexpectedToken` and other parse errors
 
-`wasm-tools component wit <file>`
+The parser tells you what went wrong, but not where.
+Run `wasm-tools component wit <file>` on the same file to get the exact line.
 
-Run this to find the line.
-The parser reports what went wrong, but not where; this command parses the same grammar and prints a precise location.
+If `wasm-tools` accepts the file but `gen` doesn't, the file probably uses a WIT feature the parser doesn't support yet.
 
-The most likely cause is a WIT feature the parser doesn't know yet.
-If `wasm-tools` rejects the file too, the file itself is the problem.
+Older WIT files often trip on named multi-value returns, such as `func() -> (a: u32, b: string)`.
 
-The parser is also more lenient than `wasm-tools` in a few places.
-For example, a file with no `package <ns>:<name>;` line generates bindings without complaint, and only `wasm-tools component embed` fails later with ``no `package` header was found in any WIT file for this
-package``.
-Add the package line.
+That syntax was removed from WIT, so return a `record` or a `tuple` instead.
 
 ### `error: UnknownType`, `UnknownInterface` or `UnknownWorld`
 
-Something in the file refers to a type, interface or world that isn't in the file.
-The generator reads a single file and doesn't follow dependencies.
-Flatten the WIT tree with `wasm-tools component wit` first, as described in [the WASI doc](wasi.md).
+The file refers to a type, interface or world that it doesn't contain.
+If the name is misspelled or the declaration is missing, fix that first.
 
-Package versions must match exactly, as with `wasm-tools`.
-`include wasi:cli/imports@0.2.6` doesn't find a package declared as `wasi:cli@0.2.8`.
+If it's declared in a dependency, flatten your WIT tree with `wasm-tools component wit` first, because `gen` reads a single file and doesn't look in `deps/`.
+[Working with WASI worlds](wasi.md) shows how.
+
+Versions also have to match exactly.
+For example, `include wasi:cli/imports@0.2.6` won't find a package declared as `wasi:cli@0.2.8`.
 
 ### `error: DuplicateName`
 
-Two includes brought in the same function, named import or world-level type, typically because two included worlds both include a third one.
-`wasm-tools` rejects this as well.
-Rename one side with `include ... with { name as other-name }`, which also works for world-level types.
+The world ends up with two functions, named imports or types with the same name, usually through `include`.
+A common case is two included worlds that both include a third one.
+
+Remove or rename one of the duplicates.
+For an included item, you can rename it with `include ... with { name as other-name }`.
 
 ### `error: VersionConflict`
 
 The world uses two versions of the same package, possibly through a `use` deep inside one of its interfaces.
-See [limitations.md](limitations.md#two-versions-of-the-same-package-in-one-world).
+
+Pick one version for the whole world, as explained in [Limitations](limitations.md#two-versions-of-the-same-package-in-one-world).
 
 ### `error: ReservedExportName`
 
-The world exports a function called `memory` directly, not through an interface.
-The core module already exports its memory under that name, so the two clash.
+The world directly exports a function named `memory`, which clashes with the core module's own memory export.
 Rename the function, make it `async`, or move it into an interface.
 
 ### `error: IncludeCycle`
 
 A world ends up including itself, directly or through other worlds.
-`wasm-tools` rejects this as well.
+Remove the `include` that closes the loop.
 
 ## `wasm-tools` errors
 
 ### `failed to find export of function ...`
 
-`wasm-tools component new` expected an export that the core module doesn't have.
-There are two common causes:
+`wasm-tools component new` expected an export that your core module doesn't have.
 
-- **The `comptime { _ = bindings; }` line is missing** from your component source.
-  Without it, Zig never compiles the bindings, and the module has no exports at all.
-- **`bindings.zig` is stale.** You changed an export in the WIT but didn't regenerate the bindings.
-  The same goes for imports, which fail with `failed to resolve import ...`.
+First check that your component has a `comptime { _ = bindings; }` block.
+Without it, Zig never compiles the bindings and the module exports nothing.
 
-If you renamed a function on the Zig side only, you won't get this far: the Zig build fails with `has no member named ...`.
-Remember that WIT hyphens become Zig underscores: `format-greeting` is `format_greeting` in `wit_exports`.
+If the block is there, `bindings.zig` is probably stale, or was generated for a different world than the one you pass to `embed`.
+
+Regenerate it from the same WIT and world you embed, then rebuild.
+A stale import fails the same way, with `failed to resolve import ...`.
+
+A function missing on the Zig side fails earlier, when compiling, with `has no member named ...`.
+Remember that WIT hyphens become underscores, so `format-greeting` is `format_greeting` in `wit_exports`.
 
 ### `type mismatch for function ...: expected ... but found ...`
 
 The core signature of an export doesn't match the WIT you passed to `embed`.
-The generated thunks always match the WIT they were generated from, so this means `bindings.zig` came from a different version of the WIT.
-Regenerate it.
+
+This means `bindings.zig` was generated from a different version of the WIT, so regenerate it.
 
 ### `package '...' not found`
 
-You pointed `wasm-tools component wit` at a directory whose dependencies tree is missing a referenced package.
-For `wasi:sockets`, for example, you also need `wasi:io` and `wasi:clocks` in `deps/`.
-Sockets uses pollables from io and time types from clocks.
+`wasm-tools component wit` couldn't find a package your WIT depends on in its `deps/` directory.
 
-The simplest fix is to copy the dependencies tree from a bundled example.
-`examples/http-get/wit/deps/` has a complete 0.2.6 set.
+Packages depend on each other: `wasi:sockets`, for example, also needs `wasi:io` and `wasi:clocks`.
 
-For WASI 0.3, there's no dependencies tree to assemble.
-These are single, fully resolved files, each with every package its world needs:
+The easiest fix is to copy a complete set from a bundled example.
+`examples/http-get/wit/deps/` has all of WASI 0.2.6.
 
-- `examples/wasi-demo-p3/wit/cli.wit`
-- `wit-http/http.wit`
+For WASI 0.3 there's no `deps/` tree to assemble.
+`examples/wasi-demo-p3/wit/cli.wit` and `examples/wasi-demo-p3/wit-http/http.wit` are single files with every package their worlds need, and you can pass them straight to `gen` and `embed`.
 
-You can copy them and feed them directly to `gen` and `embed`.
+### ``no `package` header was found in any WIT file for this package``
 
-### `module requires an import interface named ...` for an `@unstable` item
+Your WIT file has no `package <namespace>:<name>;` line.
+`gen` doesn't require one, but `wasm-tools` does, so add it at the top of the file.
 
-The generated bindings include items gated with `@unstable(feature = ...)`, such as `wasi:clocks/timezone` in WASI 0.3.2.
-`wasm-tools component embed` hides those items unless the feature is enabled, so `component new` then finds a core import that isn't in the embedded world.
+### `module requires an import interface named ...` or `World ... not found` for an `@unstable` item
 
-Pass the feature to `embed`, for example `--features clocks-timezone`, or use `--all-features`.
+The generated bindings include items gated with `@unstable(feature = ...)`, such as `wasi:clocks/timezone` in WASI 0.3.3.
+
+`wasm-tools component embed` hides those items unless the feature is enabled, so `component new` finds an import that isn't in the embedded world.
+
+Gated worlds behave the same way.
+For example, `embed` answers ``World `filter` not found`` for the WASI 0.3.3 `wasi:http/filter` world.
+
+Pass the feature to `embed`, for example `--features clocks-timezone` or `--features http-filter`, or use `--all-features`.
 The host must also provide the interface.
 
-Bindings you never call cost nothing.
-Zig only emits imports for functions that are referenced.
+Gated imports you never call don't matter, because Zig only emits imports for the functions you use.
+
+### `table __indirect_function_table must be an exported funcref table for thread.new-indirect`
+
+Your component uses [`wasi3.Io`](std-io.md) but doesn't export its function table.
+Link with `--export-table`, or set `export_table = true` on the executable in `build.zig`.
 
 ### `the async canonical option requires an async function type`
 
-`wasm-tools component new` refuses an `[async-lower]` import when the WIT function isn't declared `async`.
-Sync WASI 0.3 functions that return streams or futures, the `*-via-stream` family, must be lowered synchronously.
-The stream handle returns immediately; only the data transfer is asynchronous.
+The generated bindings never cause this, so look for an `extern` you wrote by hand.
 
-The generated bindings already do the right thing.
-You'll only see this error if you write an `@extern` by hand with an `[async-lower]` link name for a sync-typed WIT function.
-Drop the prefix.
+Its link name starts with `[async-lower]`, but the WIT function isn't `async`, so drop the prefix.
 
 ## Wasmtime / runtime errors
 
 ### `unknown handle index <very large number>`
 
-A raw pointer was used where a resource handle was expected, so the pointer bits were read as a table index.
-Generated bindings never do this: the constructor thunk turns your `*State` into a handle with `[resource-new]`.
-
-You'll only see it with glue code you've written by hand.
-See [resources.md](resources.md) for the pattern the bindings follow.
+A raw pointer was passed where a resource handle was expected.
+Generated bindings never do this, so look at any glue code you wrote by hand.
+See [Resources](resources.md) for how handles and `*State` pointers relate.
 
 ### `invalid expected discriminant` and friends
 
-Wasmtime read back a `result` whose tag byte doesn't match any case.
-For an `option`, the message is `invalid option discriminant`.
-For a variant or enum, it's `unexpected discriminant: N`.
+Wasmtime read back a `result` whose tag doesn't match any case.
+For an `option`, the message is `invalid option discriminant`, and for a variant or enum it's `unexpected discriminant: N`.
 
-The generated thunks always write valid tags, so this almost always means `bindings.zig` is stale: cases were added, removed, or reordered in the WIT, and the bindings weren't regenerated.
-Regenerate them.
-Never edit the generated file by hand.
+This almost always means `bindings.zig` is stale: cases were added, removed or reordered in the WIT without regenerating the bindings.
+Regenerate them, and never edit the generated file by hand.
 
 ### Garbage or `memory access out of bounds` in a returned string or list
 
-An export returned a slice that no longer points at live memory.
-For example:
+An export returned a slice that no longer points at live memory, such as a slice of a local array or of a buffer you already freed.
 
-- A slice of a local array.
-- A slice of a buffer you already freed.
-
-The host reads the bytes after your function has returned.
-Return static data, or memory from an allocator such as `std.heap.wasm_allocator`.
-The greeter's `format_greeting` is an example.
+The host reads the bytes after your function returns, so return static data or memory from an allocator such as `std.heap.wasm_allocator`.
 
 ### The component runs but produces wrong output
 
-`wasm-tools component wit zig-out/wasm/foo.component.wasm`
+Run `wasm-tools component wit zig-out/wasm/foo.component.wasm` to print what your component actually imports and exports, as WIT.
 
-This prints the interface your component actually exports and imports, as WIT.
-If that output doesn't match what you intended, the cause is usually a stale `bindings.zig` or a build against the wrong world.
+If it doesn't match what you intended, you're probably using a stale `bindings.zig` or built against the wrong world.
+Regenerate the bindings from the WIT and world you meant to use, then rebuild.
 
 ### `component imports instance wasi:http/..., but a matching implementation was not found`
 
-For a `wasi:http` client, this means you left `-S http=y` out of the Wasmtime command line.
-The flag enables the wasi-http implementation.
-Without it, Wasmtime refuses to instantiate the component.
+Add `-S http=y` to the `wasmtime run` command line to enable `wasi:http`.
 
 ### `instance export ... has the wrong type` / `function implementation is missing`
 
-For a WASI 0.3 component, first check your `-S` flags: running without `-S p3` (or with `-S p3=n`) gives exactly this error.
+For a WASI 0.3 component, first check that you passed `-S p3`.
 
-If the flags are right, this is a *version identity* mismatch, not an encoding bug.
-Wasmtime 46 and later link WASI 0.3.2 components directly, with both `wasmtime run -S p3` and `wasmtime serve -S p3,cli`.
+If you did, your Wasmtime is probably too old.
+Wasmtime 45 and earlier ship a pre-release of WASI 0.3 with different version strings, so components built against the final release can't link.
 
-Wasmtime 45 and earlier vendor the `0.3.0-rc-2026-03-15` interfaces.
-Their shapes match the final release, but named types such as `error-code` carry their interface version in their type identity.
-So a WASI 0.3.2 component fails to link every host function whose signature mentions one.
-
-Before suspecting the bindings, compare the version strings.
-On an old runtime, fetch its vendored WIT from `crates/wasi/src/p3/wit/deps/*.wit` in the wasmtime repository.
-Regenerate the bindings from it, then rebuild the otherwise identical guest.
+Upgrade Wasmtime to the version listed in the [requirements](../README.md#requirements).
 
 ### `synchronous stream.write requires the component model more async builtins feature`
 
-The message can also name:
+The message can also name `stream.read`, `future.read` or `future.write`.
 
-- `stream.read`
-- `future.read`
-- `future.write`
-
-The synchronous stream and future canon builtins have their own Wasmtime feature gate, and the generated typed intrinsics and the `wasi3` module rely on them.
-Wasmtime refuses to load the component without it.
+The stream and future helpers and the `wasi3` module use synchronous built-ins that Wasmtime only enables with `component-model-more-async-builtins`.
+Run WASI 0.3 components with both async flags:
 
 ```sh
 wasmtime run -S p3 \
@@ -206,14 +183,42 @@ wasmtime run -S p3 \
     --invoke 'run()' my.component.wasm
 ```
 
-Run WASI 0.3 components with both flags, as shown above.
+### `thread.index requires the component model threading feature`
+
+Wasmtime can also report this as `` `context.get` immediate must be zero: 1 ``.
+
+Your component uses the cooperative threading built-ins of WASI 0.3.3, which every guest built on [`wasi3.Io`](std-io.md) does.
+Add `component-model-threading` to the `-W` list:
+
+```sh
+wasmtime run -S p3 \
+    -W component-model-async,component-model-more-async-builtins,component-model-threading \
+    my.component.wasm
+```
+
+### A task's locals turn into garbage, or the guest traps in unrelated code
+
+A task started with `io.async`, `io.concurrent`, a group or a select runs on a fixed stack of 256 KiB by default.
+
+There's no guard page, so a task that goes deeper silently overwrites the memory below its stack.
+
+Move large buffers off the stack, or give tasks a bigger stack when you create the runtime:
+
+```zig
+var io_runtime: wasi3.Io = .init(std.heap.wasm_allocator, .{ .stack_size = 1024 * 1024 });
+```
 
 ## Build-system surprises
 
+### `wasi3.Io needs a wasm32-wasi guest`
+
+The guest was compiled for `wasm32-freestanding`, which `wasi3.Io` doesn't support.
+
+Build it for `wasm32-wasi` instead.
+The rest of the pipeline stays the same, as shown in [std.Io on WASI 0.3](std-io.md#building).
+
 ### Build cache reuses stale bindings
 
-This often happens when you edit a `.wit` file in a `deps/` directory.
-Passing the directory with `addDirectoryArg` doesn't register the files inside it.
+This usually happens after editing a `.wit` file in a `deps/` directory, because passing a directory with `addDirectoryArg` doesn't track the files inside it.
 
-Use the `addWitTreeAsInputs` helper from [build-integration.md](build-integration.md).
-It walks the tree during configuration and adds each `.wit` file as an explicit input.
+Use the `addWitTreeAsInputs` helper from [Build-system integration](build-integration.md) to add each `.wit` file as an input.

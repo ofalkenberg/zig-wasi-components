@@ -1,91 +1,31 @@
 # Getting started
 
-Build and run the bundled examples to check your setup.
-This page covers the tools you'll need and the output you should see.
-
-Once these steps work, your toolchain is ready.
-Then you can build [your first component](workflow.md).
+This page lists the tools you need and runs the bundled examples.
+Once they work, your setup is ready for [your first component](workflow.md).
 
 ## What you need
 
-- **Zig master**, `0.17.0-dev.2119+1bc892110` or newer.
-  The project tracks Zig master and uses the new `Io` namespace, unmanaged `ArrayList`, and `std.process.Init`.
-  An older compiler won't build it.
-- **`wasm-tools`** on your `PATH`.
-  The build script calls the `embed`, `new`, and `wit` subcommands.
-  Install it with `cargo install wasm-tools` if needed.
-- **Wasmtime** to run components.
-  Wasmtime 47 or newer runs everything on this page and the regression tests.
-  If you're stuck on an older release, keep these minimum versions in mind:
+- Zig `0.18.0-dev.1725+92560fcad` or newer.
+- [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) on your `PATH` (`cargo install wasm-tools`).
+- [Wasmtime](https://wasmtime.dev) 51 or newer to run components.
+- A Rust toolchain, only for the examples with a Rust host: `demo`, `dual`, `resource`, `async-basic` and `stream-demo`.
+- `cargo-component`, only for the Rust half of `dual` (`cargo install cargo-component`).
 
-  - `wasmtime run --invoke`, used in the [first component](workflow.md) guide, needs 33 or newer.
-  - `wasi-demo-p3` needs 46 or newer.
+If you're stuck on an older Wasmtime, `wasmtime run --invoke` needs 33 or newer, `wasi-demo-p3` needs 46 or newer, and `std-io` needs 51.
 
-  The Rust hosts embed their own copy of Wasmtime, so they don't care which CLI you have installed.
-- **A Rust toolchain** only for demos with a Rust host.
-  You don't need it to build or use the code generator.
-  The demos that need it are:
+The Rust hosts embed their own Wasmtime, so your CLI version doesn't matter for them.
 
-  - `greeter`
-  - `dual`
-  - `resource`
-  - `async-basic`
-  - `stream-demo`
-- **`cargo-component`** for the Rust half of the `dual` demo.
-  Install it with `cargo install cargo-component`.
-
-## Build the codegen CLI
+## Build the code generator
 
 ```sh
 zig build
 ```
 
-This produces `zig-out/bin/zig_wasi_components`.
-The example build steps use it to generate their bindings, and you'll use it for your own projects too.
+This builds `zig-out/bin/zig_wasi_components`, the [CLI](cli.md) that turns WIT into Zig bindings.
 
-Running it without arguments prints a short usage message.
-See the [CLI reference](cli.md) for details.
+## Build the examples
 
-## Run the unit tests
-
-```sh
-zig build test
-```
-
-Two test binaries run in parallel.
-One covers the CLI, and the other covers the library:
-
-- parser
-- code generator
-- ABI runtime
-- WASI helpers
-
-Expect them to take a few seconds.
-
-The code generator tests check the generated source for every major WIT construct, in both directions.
-They also cover edge cases such as indirect parameter areas, fixed-length lists, and resource methods with more than 16 flat parameters.
-
-To compile and run the component regressions too, you'll need these on PATH:
-
-- Zig
-- Python 3
-- `wasm-tools`
-- Wasmtime 47 or newer
-
-```sh
-zig build test-components
-```
-
-This builds the fixtures for `tests/components.py` in Debug and ReleaseSmall.
-It checks generated bindings, component validation, and runtime values across
-component boundaries.
-See [the regression notes](../tests/README.md) for the reproduced failures and
-coverage limits.
-
-## Build the bundled examples
-
-You'll find eight example components in `examples/`.
-Each shows a different canonical-ABI feature.
+Each example has its own build step, and a plain `zig build` doesn't build them.
 
 ```sh
 zig build demo         # zig-out/wasm/greeter.component.wasm
@@ -97,35 +37,17 @@ zig build stream-demo  # zig-out/wasm/stream-demo.component.wasm
 zig build wasi-demo    # zig-out/wasm/wasi-demo.component.wasm
 zig build wasi-demo-p3 # zig-out/wasm/wasi-demo-p3.component.wasm
                        # and zig-out/wasm/wasi-http-check.component.wasm
+zig build std-io       # zig-out/wasm/std-io.component.wasm
 ```
 
-You can run each example on its own.
-None of the eight build steps depends on another.
-`zig build` without an argument doesn't build them, so the default build stays fast.
+The sections below show how to run each one.
 
 ### The greeter demo
 
-The greeter covers the most types:
+The greeter uses most WIT types: records, lists, variants, options, results, tuples, flags, `char` and `string`.
 
-- records
-- lists
-- variants
-- options
-- results
-- tuples
-- flags
-
-It also tests indirect parameters and results, plus both directions for `char` and `string`.
-The guest calls a `log` import provided by the host.
-
-The greeter needs three imports from its host:
-
-- `log`
-- `origin`
-- `label-point`
-
-It can't run on its own with `wasmtime run --invoke` because Wasmtime refuses to start components with unsatisfied imports.
-Use the bundled Rust host instead.
+It imports `log`, `origin` and `label-point` from its host, so `wasmtime run --invoke` refuses to start it.
+Run it with the bundled Rust host instead:
 
 ```sh
 cargo build --release --manifest-path examples/greeter/rust-host/Cargo.toml
@@ -133,17 +55,13 @@ cargo build --release --manifest-path examples/greeter/rust-host/Cargo.toml
   zig-out/wasm/greeter.component.wasm
 ```
 
-The Rust host supplies those imports, calls every export, and prints one line for each result.
-It ends with `OK: Rust <-> Zig component interop (both directions) verified.`
-That line confirms a working component.
+The host calls every export and prints one line per result.
+The last line should be `OK: Rust <-> Zig component interop (both directions) verified.`
 
 ### The dual demo
 
-`dual` is the smallest end-to-end test.
-Its `math` world has one function: `export add: func(a: u32, b: u32) -> u32`.
-
-The same WIT produces two interchangeable components: one in Zig and one in Rust with `cargo-component`.
-The same Rust host can load either one.
+`dual` implements the same `math` world, with a single `add: func(a: u32, b: u32) -> u32` export, once in Zig and once in Rust.
+One Rust host loads both:
 
 ```sh
 cargo build --release --manifest-path examples/dual/host/Cargo.toml
@@ -154,74 +72,51 @@ cargo build --release --manifest-path examples/dual/host/Cargo.toml
   examples/dual/rust-impl/target/wasm32-wasip1/release/math.wasm
 ```
 
-The host calls `add(2, 3)` on both components and checks that both return `5`.
-That confirms the Zig and Rust bindings use the same wire format for the same WIT.
+The host calls `add(2, 3)` on both components and checks that each returns `5`.
 
 ### The resource demo
 
-`resource` tests the lifecycle of WIT resources.
-It defines a `counter` resource with a constructor, two methods, an accessor, and an implicit destructor.
+`resource` implements a `counter` resource with a constructor, methods and a destructor.
 
-```wit
-resource counter {
-  constructor(initial: u32);
-  increment: func();
-  add: func(n: u32);
-  get: func() -> u32;
-}
+```sh
+cargo build --release --manifest-path examples/resource/host/Cargo.toml
+./examples/resource/host/target/release/counts-host \
+  zig-out/wasm/counts.component.wasm
 ```
 
-The Zig implementation is in `examples/resource/component.zig`.
-It fits on one screen.
+Expect:
 
-The Rust host creates two counters, mutates them, and verifies their state.
-It then drops both handles, which runs the Zig destructor.
-See [the resources doc](resources.md) for the full pattern.
+```
+counter1 = 17
+counter2 = 150
+OK: resource lifecycle (constructor -> methods -> drop) verified.
+```
+
+[Resources](resources.md) explains how to write one.
 
 ### The http-get demo
 
+`http-get` fetches `https://example.com/` through `wasi:http` and prints `HTTP 200` followed by the page:
+
 ```sh
-zig build http-get
 wasmtime run -S http=y zig-out/wasm/http-get.component.wasm
 ```
 
-The component requests `https://example.com/` and prints the status line and response body.
-It talks to the host through generated bindings, with no hand-written glue:
-
-- `wasi:http`
-- `wasi:io`
-- `wasi:cli`
-
-The first `wasm-tools` call resolves the world and all its dependencies, including their dependencies, from `examples/http-get/wit/deps/`.
-It puts all the packages in one WIT file and passes that file to `zig_wasi_components gen`.
-
-The result is a roughly 350 KB `bindings.zig` file.
-It covers the WASI 0.2.6 interfaces that `world client` needs.
-See [the WASI doc](wasi.md) for this toolchain pattern.
+Its WIT is a `deps/` tree that the build flattens with `wasm-tools component wit` before generating bindings.
+[WASI worlds](wasi.md) shows how to do the same in your own project.
 
 ### The async-basic demo
 
-`async-basic` exercises the async-with-callback canonical ABI in both directions.
-The Zig guest exports five `async func` functions:
-
-- `succ`
-- `measure`
-- `greet`
-- `promise`
-- `relay`
-
-They use the complete `[async-lift]`, `[callback]`, and `[task-return]` flow.
-`relay` also calls the async host import `tick` through `[async-lower]`.
-A Rust host using tokio runs the example.
+`async-basic` has async exports and calls an async host import.
+Run it with its Rust host:
 
 ```sh
-zig build async-basic
 cargo build --release --manifest-path examples/async-basic/rust-host/Cargo.toml
 ./examples/async-basic/rust-host/target/release/host \
   zig-out/wasm/async-basic.component.wasm
 ```
 
-Expect a six-line transcript:
+Expect:
 
 ```
 succ(41) = 42
@@ -232,25 +127,11 @@ promise(21) -> 42
 OK
 ```
 
-The host creates the component instance with `instantiate_async` and runs calls under `run_concurrent`.
-It attaches stream and future consumers to read everything from `greet` and `promise`.
-This output confirms that both async exports and async imports work.
-
 ### The stream-demo demo
 
-`async-basic` already returns a `stream<u8>`, which the host reads directly as bytes.
-`stream-demo` shows how typed, non-byte streams work.
-
-The guest has two exports:
-
-- `squares -> stream<u32>`
-- `fibonacci -> stream<u64>`
-
-Both use one generic producer.
-This tests lifting four-byte and eight-byte elements.
+`stream-demo` returns typed streams, a `stream<u32>` and a `stream<u64>`, to a Rust host:
 
 ```sh
-zig build stream-demo
 cargo build --release --manifest-path examples/stream-demo/rust-host/Cargo.toml
 ./examples/stream-demo/rust-host/target/release/host \
   zig-out/wasm/stream-demo.component.wasm
@@ -264,59 +145,57 @@ fibonacci(10) -> [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
 OK
 ```
 
-The Rust host drains both readable ends with one generic `Collector<T>`.
-It reads typed items directly from the component-model `Source<T>`.
-
 ### The wasi-demo demo
 
-`wasi-demo` uses the [`wasi` convenience module](wasi-module.md).
-Its world includes the real `wasi:cli/command@0.2.6` world, plus the `wasi:http` client imports.
-One guest tries all of these:
-
-- clocks
-- randomness
-- stdio
-- environment
-- terminal probes
-- a filesystem round trip
-- a DNS lookup
-- a live HTTPS GET
+`wasi-demo` tries the WASI 0.2 [convenience module](wasi-module.md): clocks, randomness, stdio, environment, a file round trip in the preopened directory, a DNS lookup and an HTTPS request.
 
 ```sh
-zig build wasi-demo
 wasmtime run \
     -S http=y -S allow-ip-name-lookup \
     --env HOME=/home/user --dir /tmp \
     zig-out/wasm/wasi-demo.component.wasm hello world
 ```
 
+It prints one section per feature, then `status = 200` for the request to `https://example.com/` and the start of the page.
+
 ### The wasi-demo-p3 demo
 
-`wasi-demo-p3` does much the same through the `wasi3` module.
-It targets the final `wasi:cli/command@0.3.2` world.
-It covers:
-
-- stream-based stdio
-- file I/O
-- async clock sleeps
-- a `stream<directory-entry>` listing
-- DNS
-
-The same step builds a second guest, an HTTP service for `wasi:http/service@0.3.2` that makes its own outbound request.
-Both components are validated with `wasm-tools component new`.
+`wasi-demo-p3` does much the same with the WASI 0.3 module, against `wasi:cli/command@0.3.3`.
+It prints what it finds and ends with `done`.
 
 ```sh
-zig build wasi-demo-p3
+wasmtime run -S p3,inherit-network=y,allow-ip-name-lookup=y \
+    -W component-model-async,component-model-more-async-builtins \
+    --dir . zig-out/wasm/wasi-demo-p3.component.wasm
 ```
 
-Wasmtime 46 and later run the demo without changes.
-See [the `wasi` module doc](wasi-module.md) for the run command.
+The same step builds `wasi-http-check.component.wasm`, an HTTP service that makes an outgoing request for each request it receives:
 
-Wasmtime 45 and earlier can't link a WASI 0.3.2 component.
+```sh
+wasmtime serve -S p3,cli \
+    -W component-model-async,component-model-more-async-builtins \
+    zig-out/wasm/wasi-http-check.component.wasm
+```
 
-## Where to next
+From another terminal, run `curl -i http://127.0.0.1:8080/`.
+The response carries an `x-upstream-status` header with the status of the service's own outgoing request, which should be `200`.
 
-- Pick a WIT file to bind, even a tiny one.
-  Follow [your first component](workflow.md).
-  It's the most direct walkthrough of the whole process.
-- Rust hosts can copy the structure in `examples/greeter/rust-host/` or `examples/resource/host/`.
+### The std-io demo
+
+`std-io` is a WASI 0.3 command written only against `std.Io`.
+It hashes every regular file in the directory it's given, one concurrent task per file.
+
+```sh
+wasmtime run -S p3 \
+  -W component-model-async,component-model-more-async-builtins,component-model-threading \
+  --dir .::. zig-out/wasm/std-io.component.wasm
+```
+
+Each digest should match what `shasum -a 256` prints for the same file.
+[std.Io on WASI 0.3](std-io.md) explains how to write your own.
+
+## Next
+
+Build [your first component](workflow.md).
+
+If you're writing your own Rust host, `examples/greeter/rust-host/` and `examples/resource/host/` are good starting points.

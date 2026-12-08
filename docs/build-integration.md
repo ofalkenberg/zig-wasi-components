@@ -1,79 +1,35 @@
 # Build-system integration
 
-Use `zig build` to generate bindings, compile Zig, and run `wasm-tools`.
-Doing those steps by hand is fine while you're trying things out, but it gets tedious once your project grows past a few files.
+Running `gen`, the Zig compiler and `wasm-tools` by hand gets old quickly.
+This page gives you a `build.zig` that runs the whole pipeline in a single `zig build` step.
 
-This page has a complete `build.zig` template you can paste into your project.
+## Add the dependency
 
-The bundled examples use the same pattern.
-The root `build.zig` is the reference implementation, with eight working variants:
-
-- `demo`
-- `dual`
-- `resource`
-- `http-get`
-- `async-basic`
-- `stream-demo`
-- `wasi-demo`
-- `wasi-demo-p3`
-
-## What the pipeline looks like
-
-For a component without WASI dependencies, the steps are:
-
-1. Run `zig_wasi_components gen <wit-file> <world>` and capture
-   stdout into a generated `bindings.zig`.
-2. Compile `component.zig` (which imports the generated bindings)
-   to a `wasm32-freestanding` core module.
-3. Run `wasm-tools component embed <wit-file> <core.wasm>` to add
-   the component-type custom section.
-4. Run `wasm-tools component new <embedded.wasm>` to wrap it as a
-   component.
-5. Install the final `.component.wasm` to the output prefix.
-
-If your component has WASI dependencies, do this before step 1:
-
-1a. Run `wasm-tools component wit <wit-dir>` and capture stdout
-    into `resolved.wit`. Then feed that file to `gen`.
-
-The template below covers both cases.
-Add the dependency-resolution step when you need it.
-
-## Depend on `zig-wasi-components` from your project
-
-Add the dependency to your `build.zig.zon`:
+`zig fetch --save <url>` adds the package to your `build.zig.zon` as `zig_wasi_components`, with its `url` and `hash` filled in.
+To use a local checkout instead, point the entry at it:
 
 ```zig
 .dependencies = .{
     .zig_wasi_components = .{
-        .url = "https://example.invalid/zig-wasi-components.tar.gz",
-        .hash = "...",
+        .path = "../zig-wasi-components",
     },
 },
 ```
 
-For local development, replace `.url` and `.hash` with
-`.path = "../zig-wasi-components"`.
-Use the path where you checked out the project.
-
 ## Template `build.zig`
 
-This is the minimum you need to build one component end to end.
-Replace these with your own world name and file paths:
-
-- `my-world`
-- `my-package.wit`
-- `src/component.zig`
+This builds one component end to end, calling `wasm-tools` from your `PATH`.
+Replace `my-world`, `wit/my-package.wit` and `src/component.zig` with your own world name and paths.
 
 ```zig
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // The generator runs on the build machine.
     const zwc = b.dependency("zig_wasi_components", .{
-        .target = target,
+        .target = b.graph.host,
         .optimize = optimize,
     });
     const zwc_mod = zwc.module("zig_wasi_components");
@@ -84,14 +40,14 @@ pub fn build(b: *std.Build) void {
         .os_tag = .freestanding,
     });
 
-    // 1. Generate bindings.zig from the WIT.
+    // Generate bindings.zig from the WIT.
     const gen = b.addRunArtifact(gen_exe);
     gen.addArg("gen");
     gen.addFileArg(b.path("wit/my-package.wit"));
     gen.addArg("my-world");
     const bindings = gen.captureStdOut(.{ .basename = "bindings.zig" });
 
-    // 2. Compile component.zig + bindings into a core wasm module.
+    // Compile your code and the bindings into a core wasm module.
     const guest_mod = b.createModule(.{
         .root_source_file = b.path("src/component.zig"),
         .target = wasm_target,
@@ -114,32 +70,40 @@ pub fn build(b: *std.Build) void {
     guest.entry = .disabled;
     guest.rdynamic = true;
 
-    // 3. wasm-tools component embed (adds the component-type section).
+    // Wrap the core module into a component.
     const embed = b.addSystemCommand(&.{ "wasm-tools", "component", "embed" });
     embed.addFileArg(b.path("wit/my-package.wit"));
     embed.addArtifactArg(guest);
+    embed.addArgs(&.{ "--world", "my-world" });
     const embedded = embed.addPrefixedOutputFileArg("-o", "embedded.wasm");
 
-    // 4. wasm-tools component new (final component).
     const new = b.addSystemCommand(&.{ "wasm-tools", "component", "new" });
     new.addFileArg(embedded);
     const component = new.addPrefixedOutputFileArg("-o", "my-component.component.wasm");
 
-    // 5. Install to zig-out/wasm/.
     const install = b.addInstallFile(component, "wasm/my-component.component.wasm");
     const step = b.step("component", "Build the component");
     step.dependOn(&install.step);
 }
 ```
 
-Run `zig build component` and you'll get `zig-out/wasm/my-component.component.wasm`.
+`zig build component` then produces `zig-out/wasm/my-component.component.wasm`.
+
+In `src/component.zig`, `@import("bindings")` gives you the generated bindings and `@import("zig_wasi_components")` the runtime.
+The file also needs the `wit_exports` declaration and the comptime pull-in described in [bindings.md](bindings.md).
+
+Components have no `main`, hence `entry = .disabled`.
+`rdynamic = true` keeps `cabi_realloc` and the exported functions in the module even though nothing inside it calls them.
+Without it, `wasm-tools component new` fails with `failed to find export of ...`.
+
+A component written against [std.Io](std-io.md) targets `wasm32-wasi` rather than `wasm32-freestanding`, and needs `export_table = true`.
+That page shows the changes.
 
 ## Template extension: WASI deps
 
-If your WIT has a `deps/` tree, add a `wasm-tools component wit` step.
-It resolves the tree into a single file, which you pass to `gen` instead of the raw WIT.
+When your WIT pulls in packages from a `deps/` tree, `gen` needs the tree flattened into one file first (see [wasi.md](wasi.md)).
 
-Here's the full pattern from this repository's `build.zig`:
+Add a `wasm-tools component wit` step and feed its output to `gen` in place of the raw WIT:
 
 ```zig
 const resolve = b.addSystemCommand(&.{ "wasm-tools", "component", "wit" });
@@ -149,56 +113,42 @@ const resolved = resolve.captureStdOut(.{ .basename = "resolved.wit" });
 
 const gen = b.addRunArtifact(gen_exe);
 gen.addArg("gen");
-gen.addFileArg(resolved);     // Captured output, not a static path.
+gen.addFileArg(resolved);
 gen.addArg("my-world");
 const bindings = gen.captureStdOut(.{ .basename = "bindings.zig" });
 ```
 
-The `embed` step can take the same resolved file:
+`embed` takes the same resolved file:
 
 ```zig
 const embed = b.addSystemCommand(&.{ "wasm-tools", "component", "embed" });
 embed.addFileArg(resolved);
 embed.addArtifactArg(guest);
-embed.addArgs(&.{ "--world", "demo:mypackage/my-world" });
+embed.addArgs(&.{ "--world", "my-world" });
 const embedded = embed.addPrefixedOutputFileArg("-o", "embedded.wasm");
 ```
 
-You only need `--world` when your package declares more than one world, but it's fine to name it either way.
-This repository's `build.zig` passes the `wit` directory to `embed`
-instead, with a second `addWitTreeAsInputs` call.
-Both work.
-
 ## Why `addWitTreeAsInputs` is necessary
 
-`addDirectoryArg` registers the directory entry as a build input.
-It doesn't register the files inside it.
+`addDirectoryArg` only tracks the directory itself, not the files inside it.
+Without this helper, editing a `.wit` file under `deps/` wouldn't trigger a rebuild, and you'd keep getting stale bindings.
 
-If you edit a `.wit` file inside `deps/`, Zig's build cache misses the
-change.
-It then reuses the old `resolved.wit` and everything built from it.
+The helper registers every `.wit` file in the tree as an input.
+It doesn't descend into symlinked directories, so if `deps/` is a symlink, call it on `wit/deps` as well.
 
-The helper at the top of `build.zig` walks the tree at configure time.
-It registers every `.wit` file as an explicit input.
-If `deps/` is a symlink to a directory, pass that directory to the helper as well.
-The `wasi-demo` example does this for both `resolve` and `embed`.
-
-You can copy the helper straight into your own `build.zig`:
+Copy it into your `build.zig`:
 
 ```zig
 fn addWitTreeAsInputs(b: *std.Build, run: *std.Build.Step.Run, rel_root: []const u8) void {
     const io = b.graph.io;
-    var dir = b.root.openDir(io, rel_root, .{ .iterate = true }) catch |e| switch (e) {
+    var dir = b.package.root.openDir(io, rel_root, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => return,
         else => std.debug.panic("addWitTreeAsInputs: cannot open '{s}': {t}", .{ rel_root, e }),
     };
     defer dir.close(io);
     var walker = dir.walk(b.allocator) catch |e|
         std.debug.panic("addWitTreeAsInputs: walker init failed: {t}", .{e});
-    defer if (@TypeOf(std.Io.Dir.Walker.deinit) == fn (*std.Io.Dir.Walker, std.Io) void)
-        walker.deinit(io)
-    else
-        walker.deinit();
+    defer walker.deinit(io);
     while (true) {
         const maybe_entry = walker.next(io) catch |e|
             std.debug.panic("addWitTreeAsInputs: walker step failed: {t}", .{e});
@@ -211,50 +161,12 @@ fn addWitTreeAsInputs(b: *std.Build, run: *std.Build.Step.Run, rel_root: []const
 }
 ```
 
-## Why `exe.entry = .disabled` and `exe.rdynamic = true`
+## Building several components
 
-Components don't have a `main`.
-The first line tells the Zig wasm linker not to require one.
-The second keeps every public export, even if it looks unused.
+The root `build.zig` of this repository builds every example, and each of its steps is a self-contained pipeline you can adapt.
 
-That includes:
+`http-get` and `wasi-demo` flatten a `deps/` tree for `gen` as above, but give `embed` the WIT directory itself, with the same `addWitTreeAsInputs` calls.
 
-- `cabi_realloc`
-- every `export fn`
-- every `cabi_post_*`
+If you build several components from WIT that's already in a single file, copy its `addComponent` helper.
 
-Without `rdynamic = true`, the core module exports nothing but its
-memory, and `wasm-tools component new` rejects it with
-`failed to find export of function ...`.
-
-## Where to find the canonical template
-
-Look in the root `build.zig`.
-These steps use the version without dependencies:
-
-- `demo`
-- `dual`
-- `resource`
-- `async-basic`
-- `stream-demo`
-
-These use the WASI dependency-tree version:
-
-- `http-get`
-- `wasi-demo`
-
-Each step works on its own.
-You can copy one into a new project and change the file paths.
-
-The `wasi-demo-p3` step shows a third option, for WIT that's already fully resolved in one file without a `deps/` tree.
-The `addComponent` helper handles code generation, compilation, embedding, and `component new`.
-
-A small `ComponentSpec` literal supplies:
-
-- the name
-- the root source
-- the WIT path
-- the world
-
-Copy that helper if your project builds several components from
-pre-resolved WIT files.
+It runs the whole pipeline from a small `ComponentSpec` that gives the name, root source file, WIT path and world, plus a `std_io` switch for `std.Io` guests.

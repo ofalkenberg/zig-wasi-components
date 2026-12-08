@@ -1,94 +1,70 @@
 # Limitations
 
-The project covers nearly all of the canonical ABI for WIT 0.2.x and 0.3.x.
-These are the known gaps.
-Some come from the specification itself, and the others are missing because no real-world schema needs them yet.
-
-Read this list before opening an issue.
+These are the known gaps, with a workaround when there is one.
 
 ## Stream and future intrinsics for synchronous exports
 
-Imports and async exports that mention `stream<T>` or `future<T>` get an `intrinsics_*` namespace with the operations for each payload (see [bindings.md](bindings.md#stream-and-future-intrinsics)).
-You don't get one for a synchronous export or a method of a resource you export.
+Imports and async exports that use `stream<T>` or `future<T>` get an `intrinsics_*` namespace with the operations for each payload type, as described in [Generated bindings](bindings.md#stream-and-future-intrinsics).
 
-No WASI world ships such a function, so there's nothing to validate an implementation against yet.
+Synchronous exports and methods of resources you export don't get one.
 Make the export `async` if you need to create or read streams from it.
 
 ## Async methods on resources you export
 
-An `async func` method on a resource you export is lifted as a plain synchronous function.
-`wasm-tools` accepts the result, but the method can't suspend.
-Async methods on resources you *import* work normally.
+An `async func` method on a resource you export is lifted as a plain synchronous function, so it can't suspend.
+Async methods on resources you import work normally.
 
 ## Resource helpers when an interface is both imported and exported
 
-If your world imports an interface and also exports it (`import counters; export counters;`, or under a name with `export main: counters;`), you don't get `new` / `rep` / `drop` helpers for the exported resources.
-Constructors and method receivers still convert between handles and `*State` for you.
-You lose the ability to pass your own resource as a plain `own<T>` parameter or result.
+If your world imports and exports the same interface, as in `import counters; export counters;` or `import counters; export main: counters;`, you don't get the `new`, `rep` and `drop` helpers for the exported resources.
 
-See [resources.md](resources.md#handles-to-your-own-resource).
+Constructors and methods still work, but you can't pass your own resource as a plain `own<T>` parameter or result.
+See [Resources](resources.md#handles-to-your-own-resource).
 
 ## Flags with more than 32 labels
 
-The canonical ABI specification (`CanonicalABI.md`, `alignment_flags` and `elem_size_flags`) asserts `0 < n <= 32`.
-`wasm-tools` rejects a WIT file with bigger flags, so no component can use them anyway.
-The generator fails with `error.Unsupported` when it finds one in a function signature.
+The canonical ABI caps `flags` at 32 labels, and `wasm-tools` rejects bigger ones too.
+`gen` fails with `error: Unsupported` when it finds one in a function signature.
 
-If you need more bits, split them across multiple `flags` types.
-You can also model them with a record of `bool` fields.
+Split the labels across several `flags` types, or use a record of `bool` fields.
 
 ## Two versions of the same package in one world
 
-`wasm-tools` lets a world use `test:lib/log@1.0.0` and `test:lib/log@2.0.0` side by side, for example when an included world pulls in a newer version.
-The generated Zig names leave the version out, so both would land in the same `test_lib_log` namespace.
-`gen` fails with `error: VersionConflict` instead.
+A world can't use two versions of the same package, such as `test:lib/log@1.0.0` and `test:lib/log@2.0.0`, even though `wasm-tools` allows it.
+
+The generated Zig names leave the version out, so both would land in the same namespace, and `gen` fails with `error: VersionConflict` instead.
+
 This also applies to versions reached through `use`, and to different interfaces of the same package.
 Pick one version for the whole world.
+The WIT file itself can contain several versions, as long as the world only uses one.
 
-The file itself may contain several versions of a package.
-Only the one the world uses ends up in the bindings.
-
-## Multi-named result tuples
-
-WIT used to allow returns such as `func() -> (a: u32, b: string)`.
-That's a tuple-like return with a name for each element.
-
-WIT removed this syntax, and so did modern `wasm-tools`.
-The parser rejects it too.
-Use a `record` or `tuple` return type instead.
-
-## HTTP request bodies in the `wasi3` convenience module
+## HTTP request bodies in the `wasi3` module
 
 `wasi3.http.fetch` supports methods and headers but not request bodies.
-`Request` has no `body` field, so if you try to send one, you'll get a compile error rather than a runtime surprise.
+`Request` has no `body` field, so trying to send one is a compile error.
 
-A blocking wrapper can't provide request bodies.
-The WASI 0.3 host only responds after the request body stream is dropped, and you can only write the body while `client.send` is in flight.
-So the two must interleave.
+The body has to be written while `client.send` is still pending, which a single blocking call can't do.
 
-To send a body, use `wasi:http/types@0.3.2` through the generated bindings from a [state-machine async export](bindings.md#typed-state-machine-form).
-The 0.2 module's `wasi.http.fetch` still supports bodies.
+To send a body, use the generated bindings for `wasi:http/types@0.3.3` and `wasi:http/client@0.3.3` from a [state-machine async export](bindings.md#typed-state-machine-form), and write the body stream while `send` is in flight.
+The WASI 0.2 module's `wasi.http.fetch` does support bodies.
 
-## CLI ergonomics
+## Operating-system features behind `std.Io`
 
-The CLI doesn't have:
+[`wasi3.Io`](std-io.md) implements the parts of `std.Io` that WASI 0.3 can express.
 
-- A `--help` flag.
-- A version subcommand.
-- A machine-readable output mode.
+File permissions and owners, file locks, `realPath`, processes, memory maps and Unix domain sockets have no WASI 0.3 equivalent.
+Those calls fail with the errors listed in [std.Io on WASI 0.3](std-io.md#what-is-not-available).
 
-You get the `dump` and `gen` subcommands and their exit codes.
+Task stacks have a fixed size and no guard page, so a task that overflows its stack corrupts memory instead of trapping.
+[Troubleshooting](troubleshooting.md#a-tasks-locals-turn-into-garbage-or-the-guest-traps-in-unrelated-code) shows how to raise the size.
 
-Parse errors name the problem, such as `UnexpectedToken`, but don't tell you where it is.
-Run `wasm-tools component wit` on the same file to find the line.
+## CLI
 
-To script the generator, run it with the file and world.
-The exit code is non-zero on any failure, and errors go to stderr.
+The CLI only has the `dump` and `gen` subcommands, with no `--help` flag, version subcommand or machine-readable output.
 
-## File watching and incremental code generation
+For scripts, it exits with a non-zero code on any failure and prints errors to stderr.
 
-The CLI runs once and exits.
-Each run parses the WIT again and writes out the full bindings.
+Parse errors name the problem, such as `UnexpectedToken`, but not the line.
+Run `wasm-tools component wit` on the same file to find it.
 
-That works for component projects because WIT doesn't change often.
-An LSP-style server would help if you're editing WIT in a tight loop, but one isn't planned.
+There is no watch mode either, so run `gen` again, or your `zig build` step, after editing the WIT.

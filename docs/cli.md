@@ -1,36 +1,28 @@
 # The CLI
 
-Build steps use the `zig_wasi_components` binary.
-You can also run it directly to generate bindings for your own projects.
-
-It has two subcommands:
-
-- `dump` parses a WIT file and prints a summary.
-- `gen` generates Zig source for the world you choose.
-
-After `zig build`, the binary is at `zig-out/bin/zig_wasi_components`.
-This page assumes that path is on your `PATH`.
-You can also use the full path.
-
-## Usage at a glance
+`zig_wasi_components` generates Zig bindings from a WIT file.
+`zig build` puts it in `zig-out/bin/`, and the examples on this page assume that directory is on your `PATH`.
 
 ```
 zig_wasi_components dump <wit-file>           describe a WIT file
 zig_wasi_components gen  <wit-file> <world>   emit Zig bindings to stdout
 ```
 
-Both subcommands accept one `.wit` file.
-The file must be self-contained.
+Running it without arguments prints this usage.
+There is no `--help` flag.
 
-A `use foo:bar/baz` reference to another package must resolve within that
-file, either to an existing package block or to a type elsewhere in the file.
-The package-block form is the multi-package format that
-`wasm-tools component wit` creates.
+## Input files
 
-The CLI doesn't search a `deps/` directory itself.
-The [WASI doc](wasi.md) explains how to flatten a directory tree into one file.
+Both commands read a single `.wit` file and never look in `deps/` directories.
+`gen` also needs everything the chosen world refers to, including types and interfaces from other packages, to be in that file.
+
+For a WIT tree spread over several files, flatten it into one file with `wasm-tools component wit` first, as shown in [WASI worlds](wasi.md).
 
 ## `dump`
+
+`dump` prints a summary of the file: its package, its worlds with their imports and exports, and any other packages it contains.
+
+Use it to check that a file parses and to find the world name to pass to `gen`.
 
 ```sh
 $ zig_wasi_components dump examples/greeter/greeter.wit
@@ -45,36 +37,21 @@ package demo:greeter@0.1.0
     ...
 ```
 
-`dump` parses the file and prints a short description.
-Use it to check that the parser accepts your file or to find the world
-name for `gen`.
-
-The summary lists each world with its imports and exports.
-For a multi-package file, such as the output of
-`wasm-tools component wit`, it also lists the other packages and their
-interfaces.
-
-If the file doesn't parse, `dump` prints an error name such as
-`error: UnexpectedToken`, without a location.
-Run `wasm-tools component wit` on the file to find the line.
-`gen` uses the same parser, so it fails the same way.
+When the file doesn't parse, you only get an error name such as `error: UnexpectedToken`, with no line number.
+Run `wasm-tools component wit` on the same file to find the line.
 
 ## `gen`
+
+`gen` writes the bindings for one world to stdout:
 
 ```sh
 zig_wasi_components gen examples/greeter/greeter.wit greeter > bindings.zig
 ```
 
-`gen` parses the file, finds the named world, and writes generated Zig
-source to stdout.
-You can redirect that output to a file, as above, or pipe it into a build.
+The world is a bare name, the one after the `world` keyword.
+For `world client` in package `demo:httpget`, pass `client`, not `demo:httpget/client`.
 
-The world argument is a **bare identifier**.
-Use the name after the `world` keyword.
-Don't include a package prefix.
-
-For `world client`, pass `client`.
-Don't pass `demo:httpget/client`.
+If the world isn't in the file, `gen` says so and lists the worlds it found, or the interfaces when the file has no world at all:
 
 ```
 $ zig_wasi_components gen examples/http-get/wit/deps/sockets/udp.wit udp
@@ -85,60 +62,13 @@ error: world 'udp' not found in examples/http-get/wit/deps/sockets/udp.wit
          - udp
 ```
 
-If the world is missing, the CLI prints a friendly error and lists the
-worlds declared in the file.
-If there are no worlds, it lists interfaces instead.
+An error such as `error: UnknownInterface`, `error: UnknownType` or `error: UnknownWorld` means the world refers to something that isn't in the file.
+Pass the flattened WIT instead.
 
-A world argument containing `:` or `/` also gets a reminder that it
-must be a bare identifier.
-The CLI exits with a non-zero status, so build scripts can detect the failure.
+[Generated bindings](bindings.md) describes what's in the output.
+To run `gen` from `build.zig`, capture its stdout with `captureStdOut(.{ .basename = "bindings.zig" })`, or start from the template in [Build-system integration](build-integration.md).
 
-`gen` needs everything the world refers to in the same file.
-A `use` of a type from a missing package fails with
-`error: UnknownType`.
-A missing interface or included world fails with
-`error: UnknownInterface` or `error: UnknownWorld`.
-When you see one of these, pass the flattened WIT instead (see
-[the WASI doc](wasi.md)).
+## Exit status
 
-### What `gen` actually emits
-
-The output starts with the WIT types, then a namespace for each imported
-interface with Zig wrappers for its functions.
-Functions the world imports directly live in `bindings.imports`.
-At the bottom, you'll find the glue the host calls:
-
-- `cabi_realloc`
-- one `export fn` per exported function, forwarding to your `wit_exports`
-- the `cabi_post_*` hooks
-
-See [bindings.md](bindings.md) for the full layout and the WIT-to-Zig
-type mapping.
-
-## Exit codes
-
-- `0`: success, and running without arguments.
-- non-zero: everything else, including:
-
-  - a missing world
-  - missing arguments
-  - an unknown subcommand
-  - parse errors
-  - unreadable files
-
-  Errors go to stderr.
-
-The CLI doesn't support `--help` yet.
-Running it without arguments prints the usage shown at the top of this
-page.
-
-## Integrating in shell scripts
-
-```sh
-zig_wasi_components gen world.wit my-world > bindings.zig
-```
-
-The simplest approach is to redirect stdout to a file, as above.
-
-In `build.zig`, call `captureStdOut(.{ .basename = "bindings.zig" })` on the run step.
-See [build-integration.md](build-integration.md) for a complete template.
+The CLI exits with 0 on success and when run without arguments.
+Any error, such as missing arguments, a missing world, a parse error, an unreadable file or an unknown command, exits with a non-zero status and a message on stderr.
