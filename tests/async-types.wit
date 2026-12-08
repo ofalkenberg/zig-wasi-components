@@ -5,6 +5,20 @@ interface api {
   nested: async func() -> stream<future<u64>>;
   repeated: async func(a: numbers, b: numbers) -> stream<u64>;
   signal: async func(x: future) -> bool;
+  record pair { name: string, tags: list<tuple<string, u32>> }
+  variant unit { only }
+  total: func(items: list<pair>) -> u32;
+  total-later: async func(items: list<pair>) -> u32;
+  pairs: async func(n: u32) -> list<pair>;
+  pairs-now: func(n: u32) -> list<pair>;
+  units: func(xs: list<unit>) -> u32;
+  sizes: func(s: string, xs: list<u32>) -> u32;
+  sizes-later: async func(s: string, xs: list<u32>) -> u32;
+  hold: async func(x: future, throttle: bool) -> u32;
+  resource tally {
+    constructor(base: u32);
+    add: async func(items: list<pair>, more: list<pair>) -> u32;
+  }
 }
 world provider { export api; }
 world demo { import api; export run: async func() -> bool; }

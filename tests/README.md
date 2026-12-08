@@ -10,11 +10,25 @@ zig test src/root.zig -O ReleaseFast
 `test-components` uses the Zig executable that started the build.
 It needs Python 3, `wasm-tools`, and `wasmtime` on `PATH`.
 It checks the fixture WIT with the reference parser, then compiles the generated bindings and validates the components in Debug and ReleaseSmall.
-The WASI 0.3.2 fixtures check all imports used by the command and HTTP service bindings, including optional interfaces.
+The WASI 0.3.3 fixtures check all imports used by the command and HTTP service bindings, including optional interfaces.
 The runtime fixtures check returned values in Wasmtime.
-Imported calls use a second component as their implementation. Temporary
-build files are removed when the runner exits. The HTTP failure fixture
-fails while finishing its request body, before a network request is sent.
+Imported calls use a second component as their implementation.
+Temporary build files are removed when the runner exits.
+The HTTP failure fixture fails while finishing its request body, before a network request is sent.
+
+The `std.Io` fixtures share `checks.zig`, print one `ok: <check>` line per check, and the runner compares the whole output.
+They are built for `wasm32-wasi` with an exported function table, must not import WASI preview 1, and run under Wasmtime with `component-model-threading`.
+
+`std-io.zig` drives the `wasi3.Io` backend through `std.Io` alone: tasks and cancellation, the synchronization primitives, files in a temporary preopen, stdin, TCP, UDP and DNS.
+
+`std-io-minimal.zig` runs the same backend in a world that only imports stdout and the clocks, so it has to work without stdin, files or sockets.
+
+`held-verdict.zig` reads stdin from and writes stderr to `held-verdict-provider.zig`, which ends each stream without sending its verdict.
+Wasmtime always sends the verdict with the end of the stream, so that's the only way to make a read or a write wait on one.
+The fixture cancels that read and that write, then checks that the next one still gets the verdict.
+
+`short-write.zig` runs under a file size limit, so the host writes part of a file write before it fails.
+The host doesn't say how much it stored, so the call must report the host's error, not a count nobody confirmed.
 
 The following failures were reproduced against the original implementation
 at `a01bf3d9264abe4f4cc2136481bd9856bc5c7a3b`. The fixes and their regression
